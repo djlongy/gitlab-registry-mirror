@@ -1,27 +1,76 @@
 # SBOM and vulnerability scan
 
-With `MIRROR_SCAN=true`, every image that `sync` is about to copy gets a CycloneDX SBOM (Syft) and a
-vulnerability scan (Grype) first. A finding at or above `GRYPE_FAIL_ON` (default `critical`) that has a
-fix fails `scan`, and `sync` does not run. A merge request with **Pipelines must succeed** cannot merge.
+With `MIRROR_SCAN=true`, every image goes through four stages on the protected default branch:
+
+| Stage | Job | What it does |
+|---|---|---|
+| mirror | `sync` | Copies the catalog into `MIRROR_REGISTRY` and lists in `scan.txt` what it synced and no webhook has sent |
+| scan | `sbom`, `scan` | A CycloneDX SBOM (Syft) and a vulnerability scan (Grype) of each image in `scan.txt`, read from `MIRROR_REGISTRY` |
+| scan | `report` | Prints the summary table, and keeps every SBOM and scan report |
+| send | `send` | Asks the low NiFi to carry every image that passed. With `MIRROR_SEND_APPROVAL=true` it waits for a person to press play |
+
+Each image is downloaded from upstream once, by `sync`. Syft and NiFi both read the copy in
+`MIRROR_REGISTRY`, which `sync` leaves alone when its digest already matches.
+
+An image with a finding at or above `GRYPE_FAIL_ON` (default `critical`) that has a fix is held: it stays
+in `MIRROR_REGISTRY` but `send` leaves it out and sends every other image. An image is never held because
+of another one, and no other user should pull from `MIRROR_REGISTRY`, since it holds images before their
+scan.
+
+| Outcome | `sync` | `scan` | `send` |
+|---|---|---|---|
+| Every image passes | passed | passed | sends them all |
+| Some images blocked, or no SBOM could be made | passed | passed with warnings (exit 3) | sends the rest, passed with warnings (exit 3), lists what it held |
+| One image cannot be copied (after its retries) | passed with warnings (exit 3) | scans the rest | sends the rest |
+| No vulnerability database, or another job error | | failed | does not run |
+
+A held image stays unsent, so every pipeline scans it again from its kept SBOM. It is sent once a new
+digest, a newer database or an entry in `.grype.yaml` lets it pass. Merge request pipelines do not scan:
+nothing is copied or sent before the merge.
+
+## Approving the send
+
+Set `MIRROR_SEND_APPROVAL=true` (a CI/CD variable, or when running the pipeline) and `send` becomes a manual
+job. Open the `report` job's log: it lists each image with its fixable findings by severity, `passed` or
+`held`, and the CVEs behind each hold. Then press play on `send`. The same summary is the job artifact
+`scan-summary.md`. A scheduled pipeline waits for the click too, so leave it `false` where nobody watches.
 
 ## What is scanned
 
-- **Which images:** what `mirror.py pending` lists, the `images.txt` lines that `sync` has not copied at
-  their current digest. An image already synced is not scanned again by this gate. Two lines with the
-  same digest get one SBOM and one scan.
-- **From where:** the source registry in `images.txt`, by digest (`registry:docker.io/prom/prometheus@sha256:...`),
-  before the copy. The digest is pinned, so these are the bytes that `sync` copies.
-- **Charts:** a Helm chart holds no packages. `sbom` logs `chart, no packages to list` and skips it.
+- **Which images:** `mirror.py pending --synced`, the images `sync` has put in `MIRROR_REGISTRY` and no
+  webhook has sent at that digest. Two lines with the same digest get one SBOM and one scan.
+- **From where:** `MIRROR_REGISTRY`, by digest (`registry:<MIRROR_REGISTRY>/team/app@sha256:...`), with
+  the `MIRROR_REGISTRY_USERNAME` account and `MIRROR_CA_BUNDLE`. With `MIRROR_PLATFORM` that is the one
+  platform image `sync` copied.
+- **Charts:** a Helm chart holds no packages. It is left out, or `sbom` logs `chart, no packages to list`.
+- **Failures:** `scan` scans every SBOM and names each image in the log. `sbom` tries an image again twice
+  (60 s, then 120 s) when the registry answers with a rate limit (429) or the connection drops (TLS
+  handshake timeout, i/o timeout, reset).
+- **In parallel:** `sbom` and `scan` each check `MIRROR_SCAN_JOBS` images at once (default 4). Each
+  image's log is printed whole when its batch ends. Raise it on a large runner, and lower it when Syft runs
+  out of disk or memory.
+- **Disk:** Syft unpacks each image under `TMPDIR`, and Grype its database. Set `MIRROR_STAGING_DIR` to a
+  large disk when the runner's `/tmp` is small: both jobs then use `$MIRROR_STAGING_DIR/scan-<job id>`,
+  removed after the job.
+
+## Exceptions
+
+`.grype.yaml` at the repository root lists findings the gate ignores. Grype reads it because `scan` runs
+in the checkout. Each entry names one CVE on one package, says why, and says what removes it. Use it only
+when no fixed image exists yet, never to skip a finding a newer image fixes. Remove the entry once the fix
+ships: Renovate's bump makes it unnecessary, and an empty list is the normal state.
 
 ## Where the results are kept
 
 | Where | What | How long |
 |---|---|---|
-| Job artifacts of `sbom` and `scan` | `sbom/sha256-<hex>.cdx.json`, `sbom/sha256-<hex>.grype.json` | 1 week |
-| Package registry, package `registry-mirror-sbom`, version `sha256-<hex>` | The same files, uploaded by `sync` after it copies the image | Until deleted |
+| Job artifacts of `sbom`, `scan` and `report` | `sbom/sha256-<hex>.cdx.json`, `sbom/sha256-<hex>.grype.json`, `scan-summary.md` | 1 week |
+| Job artifacts of `scan` | `sbom/blocked.txt` (images that failed the gate), `sbom/missing.txt` (no SBOM could be made). `send` holds both | 1 week |
+| Package registry, package `registry-mirror-sbom`, version `sha256-<hex>` | The same files, uploaded by `report`, held images included | Until deleted |
 
-Find them under **Deploy > Package registry**. Nothing is uploaded when `scan` fails, because `sync` does
-not run. `verify` downloads the kept SBOM of an image when there is one, so Syft does not make it again.
+Find them under **Deploy > Package registry**. Nothing is uploaded when `scan` fails, because `report`
+does not run. `sync` downloads the kept SBOM of each image it lists, so Syft does not make it again. The
+version is the digest Syft read: with `MIRROR_PLATFORM`, the platform image's digest.
 
 ## Grype's vulnerability database
 
@@ -136,6 +185,7 @@ where the database comes from. `scan` sets `GRYPE_DB_AUTO_UPDATE=false` itself a
 | docker | Pull access to `SYFT_IMAGE` and `GRYPE_IMAGE` (mirror them into a registry the runner may pull from) | The job runs inside the image and calls `/syft` or `/grype` directly |
 | shell | `podman`, and pull access to the same two images | `run_image` starts the image with `podman run`, mounting the job directory |
 | shell, with the binaries | Syft and Grype installed as `/syft` and `/grype` | `run_image` calls them directly and skips podman |
+| kubernetes (including OpenShift) | Pull access to the same two images, and an image pull secret if the registry needs a login | As docker: the job pod runs the image. Neither job needs root: Syft unpacks under `TMPDIR`, Grype keeps its database in the job directory |
 
 The images are the default because one line in `.gitlab-ci.yml` pins each version for every runner, and
 the runner host needs nothing installed. Installed binaries skip the image pull but are kept current per
@@ -171,21 +221,26 @@ move them: bump the variables by hand.
 ## Rescan every image
 
 The gate scans each image once, at copy time. A vulnerability published later is found by a rescan:
-every `images.txt` image, from its kept SBOM, against the current database. It syncs nothing.
+every synced image in `MIRROR_REGISTRY`, sent or not, from its kept SBOM, against the current database.
+It copies and sends nothing.
 
 1. **Build > Pipeline schedules > New schedule**, for example nightly at 02:00, on the default branch.
 2. Add the variable `MIRROR_RESCAN` = `true`.
 
-A rescan runs `verify`, `sbom` and `scan` only. `sbom` makes an SBOM only for an image that has none kept,
-for example one synced before `MIRROR_SCAN` was turned on (it pulls that image from its source). An image whose SBOM cannot be made
-(its source unreachable, or the digest gone) does not stop the others: `scan` scans the rest, then fails
-and lists it. A finding fails the rescan pipeline and its reports are in the `scan` artifacts. The normal nightly `sync` schedule
-is not affected.
+A rescan runs `verify`, `sync` (which only lists the images), `sbom`, `scan` and `report`. `sbom` makes
+an SBOM only for an image that has none kept, for example one synced before `MIRROR_SCAN` was turned on,
+reading it from `MIRROR_REGISTRY`. An image with a finding, or whose SBOM cannot be made, does not stop
+the others: `scan` ends with a warning, and `report` lists each one. The normal `sync` schedule is not
+affected.
 
 ## Dependency-Track
 
 Set the project CI variables `DTRACK_URL` (the API base, for example `https://dtrack-api.example.com`) and
 `DTRACK_API_KEY` (masked, a key with `BOM_UPLOAD` and `PROJECT_CREATION_UPLOAD`). With `MIRROR_SCAN=true`,
-`sync` then also sends each synced image's SBOM to Dependency-Track as project `<repository>` (the
+`report` then also sends each scanned image's SBOM to Dependency-Track as project `<repository>` (the
 `MIRROR_REGISTRY` path without its host), version `<tag>@<digest>`. Dependency-Track keeps checking them
 against new advisories. A failed upload only warns: the SBOM is still in the package registry.
+
+Behind a proxy, put the Dependency-Track host in `NO_PROXY` when it is inside the network, as with
+`MIRROR_REGISTRY`. Dependency-Track itself needs outbound access to its vulnerability sources (NVD, OSV,
+GitHub Advisories) to find anything: give its server the same proxy, or it reports no findings.

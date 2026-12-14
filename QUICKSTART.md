@@ -10,7 +10,7 @@
 4. Each pipeline sends what is synced and not yet sent; the ledger in the Package Registry records each send (digest, time, pipeline) and prunes send history older than `MIRROR_LEDGER_RETENTION_DAYS` (365, `0` keeps forever) once a newer digest supersedes it. To send a batch again, **Build > Pipelines > Run pipeline** and paste images (or `images.txt` lines) into `MIRROR_RESEND_IMAGES`, one per line; `MIRROR_RESEND_ALL=true` sends everything.
 5. The low NiFi's PlanRegistryTransfer must list every target path in Allowed Repositories (`team/*` covers a team), or it refuses the request.
 
-It works when the `sync` job log ends `requested N image tag(s)` and the image appears on the high registry.
+It works when the `send` job log ends `requested N image tag(s)` and the image appears on the high registry.
 
 ## By hand
 
