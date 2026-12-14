@@ -119,7 +119,7 @@ def safe_path(value):
     """A catalog, file or directory the operator named. No .. segment and no leading dash.
     Callers use only the regex match."""
     text = os.fspath(value)
-    segment = r"(?!\.{1,2}(?:/|$))(?!-)[^/\x00-\x1f\x7f\\]+"
+    segment = r"(?!\.\.(?:/|$))(?!-)[^/\x00-\x1f\x7f\\]+"
     match = re.fullmatch(rf"/?{segment}(?:/{segment})*", text)
     if not match:
         raise UsageError(f"path {text!r} is not allowed")
@@ -1824,7 +1824,7 @@ def skopeo_login(host, side, user, password):
     verify = env_flag(f"{side}_TLS_VERIFY", True) if side else True
     tls = "true" if verify else "false"
     host_match = re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", host)
-    user_match = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,255}", user or "")
+    user_match = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@+$\\-]{0,255}", user or "")  # Harbor robot$x+y, DOMAIN\user
     if not host_match:
         raise UsageError(f"{host} is not a registry host[:port], without scheme or path")
     if not user_match:

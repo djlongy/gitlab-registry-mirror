@@ -20,6 +20,8 @@ class Hardening(unittest.TestCase):
         path = Path("images.txt")
         self.assertEqual(mirror.safe_path(path), path)
         self.assertEqual(mirror.safe_path("/tmp/mirror/images.txt"), Path("/tmp/mirror/images.txt"))
+        self.assertEqual(mirror.safe_path("./Containerfile"), Path("Containerfile"))
+        self.assertEqual(mirror.safe_path("dir/./x"), Path("dir/x"))
         for bad in ("../etc/passwd", "/tmp/../etc/passwd", "-images.txt", "foo/../../etc/passwd"):
             with self.assertRaises(mirror.UsageError):
                 mirror.safe_path(bad)
@@ -32,6 +34,12 @@ class Hardening(unittest.TestCase):
         self.assertEqual(args[-1], "low.example.internal:5000")
         self.assertEqual(args[args.index("--username") + 1], "robot")
         self.assertNotIn("pw", args)
+        for user in ("robot$project+ci", "DOMAIN\\user", "org+robot"):
+            with mock.patch.object(mirror.subprocess, "run", return_value=mock.Mock(returncode=0)) as ran, \
+                    mock.patch("builtins.print"):
+                mirror.skopeo_login("low.example.internal", None, user, b"pw")
+            args = ran.call_args.args[0]
+            self.assertEqual(args[args.index("--username") + 1], user)
         with self.assertRaises(mirror.UsageError):
             mirror.skopeo_login("-host", None, "robot", b"pw")
         with self.assertRaises(mirror.UsageError):
