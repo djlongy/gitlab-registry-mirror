@@ -109,9 +109,21 @@ def required_env(name):
 
 def registry(side):
     value = required_env(side)
-    if not re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", value):
+    match = re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", value)
+    if not match:
         raise MirrorError(f"{side} must be a registry host[:port], without scheme or path")
-    return value
+    return match.group(0)
+
+
+def safe_path(value):
+    """A catalog, file or directory the operator named. No .. segment and no leading dash.
+    Callers use only the regex match."""
+    text = os.fspath(value)
+    segment = r"(?!\.{1,2}(?:/|$))(?!-)[^/\x00-\x1f\x7f\\]+"
+    match = re.fullmatch(rf"/?{segment}(?:/{segment})*", text)
+    if not match:
+        raise UsageError(f"path {text!r} is not allowed")
+    return Path(match.group(0))
 
 
 def sha256(path):
@@ -181,6 +193,7 @@ def catalog(path, unpinned=None):
     """Every image in the catalog. Every bad line is reported at once, by file and line number. A line
     with no digest yet is left out with a warning, and added to unpinned when given: Renovate pins it."""
     images, seen, problems = [], {}, []
+    path = safe_path(path)
     for number, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -305,7 +318,7 @@ def ca_files(variable="MIRROR_CA_BUNDLE"):
     bundle = Path(setting).resolve()
     if not bundle.is_file():
         raise MirrorError(f"{variable} {setting} is not a file")
-    directory = Path(tempfile.mkdtemp(prefix="mirror-ca-"))
+    directory = safe_path(tempfile.mkdtemp(prefix="mirror-ca-"))
     atexit.register(shutil.rmtree, directory, ignore_errors=True)
     shutil.copyfile(bundle, directory / "ca.crt")  # skopeo adds every *.crt in --cert-dir to the system roots
     # curl --cacert replaces the system roots, so carry them: their file, or their directory with --capath.
@@ -368,6 +381,7 @@ def copy(source, destination, source_side=None, destination_side=None):
 
 def tls_context(verify=True):
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     if not verify:
         context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
     for bundle in {ca_files() and str(ca_files()[0]), os.environ.get("CI_SERVER_TLS_CA_FILE")} - {None, ""}:
@@ -678,6 +692,7 @@ def resolve_entry(source, target):
 def write_catalog(path, lines, drop=()):
     """Add catalog lines and keep the file sorted a to z by source. Leading comments stay at the
     top; a comment directly above an entry moves with it. An entry whose fields are in drop goes."""
+    path = safe_path(path)
     header, groups, notes = [], [], []
     for raw in (path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []):
         text = raw.strip()
@@ -1217,7 +1232,7 @@ def kept_sbom(digest, directory):
     """Download the SBOM the sync job kept for digest into directory, unless it is there already. The sbom
     job then makes only the missing ones. Not kept, or no access: nothing, and Syft makes it."""
     name = f"{digest.replace(':', '-')}.cdx.json"
-    file = Path(directory) / name
+    file = safe_path(Path(directory) / name)
     if file.exists():
         return
     api = (os.environ.get("MIRROR_GITLAB_API_URL") or os.environ.get("CI_API_V4_URL") or "").rstrip("/")
@@ -1762,7 +1777,7 @@ def references(files):
     """Image references in Containerfiles (FROM) and manifests or rendered charts (image:)."""
     found = []
     for name in files:
-        text = sys.stdin.read() if name == "-" else Path(name).read_text()
+        text = sys.stdin.read() if name == "-" else safe_path(name).read_text()
         stages = set()
         for number, line in enumerate(text.splitlines(), 1):
             match = re.match(r"\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", line, re.IGNORECASE)
@@ -1808,8 +1823,14 @@ def skopeo_login(host, side, user, password):
     """skopeo login to host as user. password is bytes sent on stdin; None leaves skopeo to ask on the terminal."""
     verify = env_flag(f"{side}_TLS_VERIFY", True) if side else True
     tls = "true" if verify else "false"
-    trust = options(None, reference=host) if verify else []
-    command = ["skopeo", "login", f"--tls-verify={tls}", *trust, "--username", user, *(["--password-stdin"] if password is not None else []), host]
+    host_match = re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", host)
+    user_match = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,255}", user or "")
+    if not host_match:
+        raise UsageError(f"{host} is not a registry host[:port], without scheme or path")
+    if not user_match:
+        raise UsageError("registry user is empty or not a login name")
+    trust = options(None, reference=host_match.group(0)) if verify else []
+    command = ["skopeo", "login", f"--tls-verify={tls}", *trust, "--username", user_match.group(0), *(["--password-stdin"] if password is not None else []), host_match.group(0)]
     result = subprocess.run(command, input=password, capture_output=password is not None, check=False)
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()[-300:] if password is not None else ""
@@ -1832,7 +1853,7 @@ def login(host=None, user=None, password_stdin=False):
                              os.environ.get(f"{side}_PASSWORD", "").encode())
         return
     host = (host or required_env("MIRROR_REGISTRY")).rstrip("/")
-    if not re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", host):
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", host):
         raise UsageError(f"{host} is not a registry host[:port], without scheme or path")
     side = side_of(host)
     user = user or (os.environ.get(f"{side}_USERNAME") if side else None)
