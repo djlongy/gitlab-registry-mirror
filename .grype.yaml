@@ -1,0 +1,12 @@
+# Vulnerability exceptions for the scan job. Grype reads this file from the job's working directory.
+# Each entry is one CVE on one package, with a reason and the condition that removes it.
+# Keep this list empty whenever possible: an entry here turns the gate off for that finding.
+ignore: []
+# Example entry (replace ignore: [] with a list):
+# ignore:
+#   - vulnerability: CVE-0000-00000
+#     package:
+#       name: zlib
+#       version: 1.3.2-r1  # pin the exact version, so any other version still fails the gate
+#       type: apk
+#     reason: No release of the base image ships the fixed version yet; remove once one does.

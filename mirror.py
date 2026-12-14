@@ -49,6 +49,11 @@ DOWNLOAD_LIMIT = 512 << 20  # a Helm repository index or chart; the largest publ
 VERSION = "0.1.0"
 # Docker Hub's pull limit: 429 with errcode TOOMANYREQUESTS, which skopeo prints as "toomanyrequests: ...".
 RATE_LIMITED = re.compile(r"toomanyrequests|too many requests", re.IGNORECASE)
+# A dropped or slow connection, often a proxy under load: a rerun of the pipeline usually works.
+NETWORK_ERROR = re.compile(r"TLS handshake timeout|i/o timeout|connection reset by peer|unexpected EOF|"
+                           r"Client\.Timeout exceeded|"
+                           r"50[234] (?:Bad Gateway|Service Unavailable|Gateway Timeout)", re.IGNORECASE)
+NETWORK_RETRIES = (5, 20, 60)  # seconds before each try again, with jitter
 rate_limit_deadline = None  # set by the first rate-limited command: the whole run waits at most this long
 
 
@@ -58,6 +63,10 @@ class MirrorError(Exception):
 
 class UsageError(MirrorError):
     """A setting that is wrong before any work starts: exit 2, like a bad option."""
+
+
+class Partial(MirrorError):
+    """Some images were held or failed and every other one was done: exit 3, which CI shows as a warning."""
 
 
 TRUE_WORDS = ("1", "yes", "y", "true", "t", "on")
@@ -253,12 +262,18 @@ def run(*args, live=False):
     # prints the header. Past that, back off 15, 30, 60 ... 300 s with jitter, until MIRROR_RATE_LIMIT_WAIT
     # seconds after the run's first rate limit, so later images fail fast instead of each waiting it out.
     global rate_limit_deadline
-    attempt = 0
+    attempt = dropped = 0
     while True:
         result = subprocess.run(args, stdout=sys.stderr if shown else subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         errors = result.stderr.decode(errors="replace")
         if not result.returncode:
             return result.stdout
+        if not RATE_LIMITED.search(errors) and NETWORK_ERROR.search(errors) and dropped < len(NETWORK_RETRIES):
+            delay = NETWORK_RETRIES[dropped] * random.uniform(0.75, 1.25)
+            dropped += 1
+            warn(f"{args[0]} {args[1]} network error; attempt {dropped + 1} in {delay:.0f} s: {errors.strip()[-200:]}")
+            time.sleep(delay)
+            continue
         if not RATE_LIMITED.search(errors):
             break
         if rate_limit_deadline is None:
@@ -784,6 +799,8 @@ def platform_digest(reference, digest, side):
     want = dict(zip(keys, wanted.split("/")))
     if chart(data):
         return digest  # a chart has no platform
+    if data.get("manifests") == []:
+        raise MirrorError(f"{reference}: is an image index that lists no images; the pin is wrong, pin the tag again")
     if "manifests" not in data:
         # A single image goes whole, but only when its config names the wanted platform.
         config = json.loads(run("skopeo", "inspect", "--config", "--raw", *options(side, reference=reference), reference))
@@ -1112,7 +1129,8 @@ def pin(image):
 def sync(path, ledger_file, dry_run=False):
     """Copy every catalog image into MIRROR_REGISTRY by digest. Safe to run any number of times: a tag
     already at its digest is left alone. The ledger records what is there, for export. With dry_run it reads
-    both registries, prints what it would copy and changes nothing: no copy, no ledger save."""
+    both registries, prints what it would copy and changes nothing: no copy, no ledger save. An image that
+    fails is reported and the rest carry on: exit 3 when some synced, 1 when none did."""
     low = registry("MIRROR_REGISTRY")
     images = catalog(path)
     if not images:
@@ -1200,9 +1218,72 @@ def sync(path, ledger_file, dry_run=False):
         progress(f"dry run: {copied} tag(s) of {len(images)} image(s) would be copied into {low}, nothing changed")
     else:
         progress(f"synced {len(images) - len(failed)} image(s) into {low}: {copied} tag(s) copied, the rest already there")
-    if failed:
-        raise MirrorError(f"{len(failed)} of {len(images)} image(s) not synced:\n  " + "\n  ".join(failed))
+    if failed:  # one image's failure never stops the others: only a run where nothing synced is an error
+        error = Partial if len(failed) < len(images) else MirrorError
+        raise error(f"{len(failed)} of {len(images)} image(s) not synced:\n  " + "\n  ".join(failed))
     return [] if dry_run else changed
+
+
+def synced_images(path, ledger_file, everything=False, sbom_dir=None):
+    """Images sync has put in MIRROR_REGISTRY and the webhook has not sent at that digest, or every synced one
+    (everything), as low/target:tag@digest: what the pipeline scans before it sends. Helm repository charts
+    hold no packages and are left out. With sbom_dir, each one's kept SBOM is downloaded there first."""
+    low = registry("MIRROR_REGISTRY")
+    ledger = load_ledger(ledger_file, low, create=False) or {}
+    synced, sent = ledger.get("synced", {}), ledger.get("sent", {})
+    for image in catalog(path):
+        key = f"{image['target']}:{image['tag']}"
+        record = synced.get(key) or {}
+        if record.get("pin") != pin(image) or CHART_SOURCE.fullmatch(image["source"].partition("@")[0]):
+            continue
+        if not everything and (sent.get(key) or {}).get("digest") == record["digest"]:
+            continue
+        if sbom_dir:
+            kept_sbom(record["digest"], sbom_dir)
+        print(f"{low}/{key}@{record['digest']}")
+
+
+SEVERITIES = ("Critical", "High", "Medium", "Low")
+
+
+def report(listing, directory):
+    """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
+    listing (what scan read) with its fixable findings by severity and whether it passed, then each held
+    image's fixable findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports, blocked.txt and missing.txt."""
+    directory = Path(directory)
+
+    def lines(file):
+        return [line.strip() for line in file.read_text().splitlines() if line.strip()] if file.exists() else []
+    blocked, missing = set(lines(directory / "blocked.txt")), set(lines(directory / "missing.txt"))
+    level = os.environ.get("GRYPE_FAIL_ON", "critical").strip().capitalize()
+    gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES
+    rows, details, held = [], [], 0
+    for reference in lines(Path(listing)):
+        file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
+        found = (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
+        fixable = [m for m in found if (m.get("vulnerability", {}).get("fix") or {}).get("state") == "fixed"]
+        counts = [sum(m["vulnerability"].get("severity") == severity for m in fixable) for severity in SEVERITIES]
+        if reference in missing:
+            result = "held: no SBOM"
+        elif reference in blocked:
+            result = "held"
+            details += [f"- `{reference}`: {m['vulnerability'].get('id')} in {m.get('artifact', {}).get('name')} "
+                        f"{m.get('artifact', {}).get('version')}, fixed in "
+                        f"{', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
+                        for m in fixable if m["vulnerability"].get("severity") in gate]
+        elif file.exists():
+            result = "passed"
+        else:
+            result = "not scanned (no packages)"
+        held += result.startswith("held")
+        rows.append(f"| `{reference}` | " + " | ".join(map(str, counts)) + f" | {result} |")
+    print(f"## Scan: {len(rows) - held} of {len(rows)} image(s) can be sent, {held} held\n")
+    print(f"Fixable findings by severity. An image is held at {level} or worse.\n")
+    print("| Image | " + " | ".join(SEVERITIES) + " | Result |")
+    print("|---|" + "---|" * len(SEVERITIES) + "---|")
+    print("\n".join(rows))
+    if details:
+        print("\n### Why each held image is held\n\n" + "\n".join(details))
 
 
 def pending(path, ledger_file, everything=False, sbom_dir=None):
@@ -1596,10 +1677,12 @@ def notify(low, images):
              os.environ.get("MIRROR_REQUEST_TOKEN", "").strip() or None)
 
 
-def request(path, ledger_file, entries=(), files_from=None, everything=False, dry_run=False):
+def request(path, ledger_file, entries=(), files_from=None, everything=False, dry_run=False, hold=None):
     """Ask the low NiFi, through MIRROR_REQUEST_URL, to carry images in MIRROR_REGISTRY: the named ones,
     else every synced catalog image (everything), else those synced and not yet sent at that digest.
-    Once the POST succeeds the ledger records each as sent: its digest, the time and, in CI, the pipeline."""
+    Once the POST succeeds the ledger records each as sent: its digest, the time and, in CI, the pipeline.
+    hold is a file of references ending @digest (what the scan blocked): every tag at one of those digests, and
+    its provenance tag, is left out, and the run ends with exit 3 once the rest are sent."""
     if not os.environ.get("MIRROR_REQUEST_URL", "").strip():
         raise MirrorError("request needs MIRROR_REQUEST_URL")
     low = registry("MIRROR_REGISTRY")
@@ -1612,8 +1695,16 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
         if not digest:  # every name is checked before the post, so a typo sends nothing
             raise MirrorError(f"{low}/{repository}:{tag} is not in MIRROR_REGISTRY; check the name, nothing was requested")
         images.append({"repository": repository, "tag": tag, "digest": digest})
+    lines = Path(hold).read_text().splitlines() if hold else []
+    held_digests = {line.split()[0].rpartition("@")[2] for line in lines if line.strip()}
+    held_tags = {provenance_tag(d) for d in held_digests}
+    held = [i for i in images if i["digest"] in held_digests or i["tag"] in held_tags]
+    images = [i for i in images if i not in held]
+    for image in held:
+        warn(f"held, the scan blocked it: {low}/{image['repository']}:{image['tag']}@{image['digest']}")
     if not images and not dry_run:
         progress("nothing new to request")
+        held_error(held)
         return
     if dry_run:
         for image in images:
@@ -1632,6 +1723,13 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
     prune_sent(ledger)
     save_ledger(ledger_file, ledger)
     progress(f"requested {len(images)} image tag(s) from {low}")
+    held_error(held)
+
+
+def held_error(held):
+    if held:
+        raise Partial(f"{len(held)} image tag(s) held by the scan, not sent:\n  "
+                      + "\n  ".join(f"{i['repository']}:{i['tag']}" for i in held))
 
 
 def land(destination, write):
@@ -2040,6 +2138,9 @@ def build_parser():
                                  help="a file of references or images.txt lines, one per line; - is stdin")
     request_command.add_argument("--all", action="store_true", help="every synced catalog image (or MIRROR_RESEND_ALL=true)")
     dry_flag(request_command, "the images it would request and the stale send records it would prune")
+    request_command.add_argument("--hold", type=Path, metavar="FILE",
+                                 help="send nothing at a digest FILE names (lines ending @digest: what the scan blocked); "
+                                      "exit 3 once the rest are sent")
 
     login_command = command(
         "login", "log in to a registry for skopeo, as skopeo login does",
@@ -2078,9 +2179,16 @@ def build_parser():
     listing.add_argument("--unpinned", action="store_true", help="list only the sources that have no digest yet")
     waiting = command("pending", "list catalog sources sync has not copied yet, one per line",
                       "  {prog} pending\n  {prog} pending --all --sbom-dir sbom   # every source, for a rescan")
-    waiting.add_argument("--all", action="store_true", help="every catalog source, synced or not")
+    waiting.add_argument("--all", action="store_true", help="every catalog source, synced or not (with --synced: every synced image)")
+    waiting.add_argument("--synced", action="store_true",
+                         help="images in MIRROR_REGISTRY not yet sent, as registry/repo:tag@digest: what the pipeline scans")
     waiting.add_argument("--sbom-dir", type=Path, metavar="DIR",
                          help="download into DIR each listed image's SBOM that the sync job kept")
+    summary = command("report", "print the scan of LIST as a Markdown table: fixable findings per image, held or passed",
+                      "  {prog} report scan.txt --sbom-dir sbom | tee scan-summary.md")
+    summary.add_argument("listing", type=Path, metavar="LIST", help="what scan read: registry/repo:tag@digest per line")
+    summary.add_argument("--sbom-dir", type=Path, metavar="DIR", default=Path("sbom"),
+                         help="the Grype reports, blocked.txt and missing.txt (default sbom)")
     check = command("check", "fail when a Containerfile or manifest uses an image the catalog lacks",
                     "  {prog} check Containerfile\n  helm template chart/ | {prog} check -")
     check.add_argument("files", nargs="+", help="Containerfiles, manifests or - for rendered YAML on stdin")
@@ -2143,7 +2251,7 @@ def main(argv=None):
                         warn(f"webhook not delivered: {error}")
         elif args.command == "request":
             request(args.catalog, ledger_file, args.images, args.files_from, args.all or env_flag("MIRROR_RESEND_ALL"),
-                    args.dry_run)
+                    args.dry_run, args.hold)
         elif args.command == "export":
             export(args.catalog, ledger_file, args.images, args.files_from, args.all or env_flag("MIRROR_RESEND_ALL"), args.output, args.max_size,
                    args.staging_dir, base, args.dry_run, args.from_source)
@@ -2166,13 +2274,18 @@ def main(argv=None):
         elif args.command == "list":
             for image in catalog(args.catalog):
                 print(f"{image['source']} -> {image['target']}:{image['tag']}")
+        elif args.command == "report":
+            report(args.listing, args.sbom_dir)
         elif args.command == "pending":
-            pending(args.catalog, ledger_file, args.all, args.sbom_dir)
+            (synced_images if args.synced else pending)(args.catalog, ledger_file, args.all, args.sbom_dir)
         else:
             check_catalog(args.catalog, args.files)
         return 0
     except UsageError as error:
         parser.error(str(error))
+    except Partial as error:
+        fail(error)
+        return 3
     except (MirrorError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
         fail(error)
         return 1

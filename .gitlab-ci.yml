@@ -6,7 +6,10 @@ workflow:
       when: never
     - if: '$CI_COMMIT_BRANCH'
 
-stages: [verify, publish]
+# verify checks the catalog. mirror copies it into MIRROR_REGISTRY, so every image is downloaded from
+# upstream once. scan reads the copies from there, and report prints what passed. send asks the low NiFi
+# to carry what passed, after a person approves it with MIRROR_SEND_APPROVAL=true.
+stages: [verify, mirror, scan, send]
 variables:
   PYTHON_IMAGE: 'docker.io/python@sha256:cd7c412d000912f29075a1b8803e43cb2f38bb67f104019df526df5ceaf30569'
   # Debug variants carry a busybox shell; the binaries are /syft and /grype. Point both at your mirror's
@@ -16,9 +19,16 @@ variables:
   SYFT_IMAGE: 'registry.example.com/mirror/anchore--syft:v1.56.0-debug@sha256:9bea1a6186677711a05ab708cf90269d05fddd5c4dd7f176c6db29043093a1af'
   GRYPE_IMAGE: 'registry.example.com/mirror/anchore--grype:v0.121.1-debug@sha256:f04c46a2e7d4d68c5a0a54f40ac727bd8a885600b4275116558d5f5518531285'
   GRYPE_FAIL_ON: 'critical'
-  # true adds the Syft SBOM and Grype scan before sync; sync waits for them. Grype needs its database:
-  # grype.anchore.io through the proxy, or a copy you host (GRYPE_DB_UPDATE_URL). See docs/scanning.md.
+  # true scans each synced image (Syft SBOM, Grype) before send; an image it blocks is held, the rest go.
+  # Grype needs its database: grype.anchore.io through the proxy, or a copy you host (GRYPE_DB_UPDATE_URL).
+  # See docs/scanning.md.
   MIRROR_SCAN: 'false'
+  # true: send waits for a person to press play, after reading the report job's summary. false: it sends
+  # as soon as the scan allows. A schedule with true waits too.
+  MIRROR_SEND_APPROVAL: 'false'
+  # How many images sbom and scan check at once. Each Syft unpacks an image under TMPDIR, so the disk needs
+  # room for this many images; lower it on a small runner.
+  MIRROR_SCAN_JOBS: '4'
   # The checks for a newer Grype or Syft release only add an error line where toolbox-data.anchore.io is blocked.
   GRYPE_CHECK_FOR_APP_UPDATE: 'false'
   SYFT_CHECK_FOR_APP_UPDATE: 'false'
@@ -26,13 +36,13 @@ variables:
     value: 'false'
     options: ['false', 'true']
     description: >-
-      true scans every image in images.txt against today's vulnerability database, from the SBOMs sync
-      kept, and syncs nothing. For a nightly schedule of its own.
+      true scans every synced image against today's vulnerability database, from the SBOMs kept, and
+      syncs and sends nothing. For a nightly schedule of its own.
   # Runner tag for every job; empty sends them to any runner that takes untagged jobs.
   MIRROR_JOB_TAG: ''
-  # How images cross: set MIRROR_REQUEST_URL (and MIRROR_REQUEST_TOKEN) as project CI variables. sync then
-  # posts one webhook request naming every synced image not yet sent; the low NiFi pulls them from
-  # MIRROR_REGISTRY itself. Unset: sync only.
+  # How images cross: set MIRROR_REQUEST_URL (and MIRROR_REQUEST_TOKEN) as project CI variables. send then
+  # posts one webhook request naming every synced image not yet sent and not held; the low NiFi pulls them
+  # from MIRROR_REGISTRY itself. Unset: sync only.
   # Resend: Build > Pipelines > Run pipeline shows these two. Every pipeline already sends what is
   # synced and not yet sent; these send images again.
   MIRROR_RESEND_IMAGES:
@@ -62,25 +72,29 @@ verify:
   script:
     - python3 mirror.py list
     - python3 -m unittest discover -s tests -v
-    # What sync copies next; sbom and scan check exactly these, or every image on a rescan. The job token
-    # reads the ledger, and the SBOMs sync kept, so Syft makes only the missing ones.
-    - |
-      if [ "$MIRROR_RESCAN" = true ]; then python3 mirror.py pending --all --sbom-dir sbom > pending.txt
-      elif [ "$MIRROR_SCAN" = true ]; then python3 mirror.py pending --sbom-dir sbom > pending.txt
-      else python3 mirror.py pending > pending.txt; fi
-    - cat pending.txt
-  artifacts:
-    paths: [pending.txt, sbom/]
-    expire_in: 1 week
+    # What sync copies next (the job token reads the ledger). Each Helm chart in it is downloaded and checked.
+    - python3 mirror.py pending
+
+# The protected default branch of a deployment, the only place a pipeline copies, scans and sends.
+# A project without a target registry is the source repository, not a deployment: nothing to do.
+.deployment:
+  rules:
+    - if: '$CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_PROTECTED != "true"'
+      when: never
+    - if: '$MIRROR_REGISTRY == null || $MIRROR_REGISTRY == ""'
+      when: never
 
 .gate: &gate
-  stage: verify
+  stage: scan
+  # Every job in a deployment names the environment: MIRROR_REGISTRY and its account are scoped to it.
+  environment:
+    name: mirror-low
+    action: prepare
   tags: [$MIRROR_JOB_TAG]
   # A docker executor runs the job in the scanner's image; a shell executor has only podman, so
   # run_image starts the same image through it, with every GRYPE_ and SYFT_ variable. Grype's database
   # goes in the job directory. For Syft only, the runner's podman login file, when it has one, is mounted
-  # read-only as its Docker config, so it can read a source in a private registry the runner can pull
-  # from. Grype reads SBOM files and gets no login.
+  # read-only as its Docker config. Grype reads SBOM files and gets no login.
   before_script:
     - |
       export GRYPE_DB_CACHE_DIR="$PWD/.grype-db"
@@ -94,63 +108,90 @@ verify:
         else
           set -- --entrypoint "$binary" "$image" "$@"
         fi
-        podman run --rm --user 0 -v "$PWD:$PWD:z" -w "$PWD" -e 'GRYPE_*' -e 'SYFT_*' "$@"
+        podman run --rm --user 0 -v "$PWD:$PWD:z" ${MIRROR_STAGING_DIR:+-v "$TMPDIR:$TMPDIR:z" -e TMPDIR} \
+          -w "$PWD" -e 'GRYPE_*' -e 'SYFT_*' "$@"
       }
+      # Syft unpacks each image under TMPDIR, Grype its database: a disk of its own with MIRROR_STAGING_DIR.
+      if [ -n "$MIRROR_STAGING_DIR" ]; then
+        export TMPDIR="$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"; mkdir -p "$TMPDIR"
+      fi
+      # MIRROR_SCAN_JOBS images at once (default 4). Each one logs to a file of its own, printed whole when
+      # its batch ends, so lines from different images never mix.
+      # ponytail: batches wait for their slowest image; a sliding window if one slow image stalls many.
+      case "${MIRROR_SCAN_JOBS:-4}" in
+        *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
+      esac
+      mkdir -p .scan-logs; started=0
+      start() {
+        "$@" > ".scan-logs/$(printf %05d "$started").log" 2>&1 < /dev/null &
+        started=$((started + 1))
+        [ $((started % ${MIRROR_SCAN_JOBS:-4})) -ne 0 ] || finish
+      }
+      finish() { wait; cat .scan-logs/*.log 2> /dev/null || true; rm -f .scan-logs/*.log; }
   after_script:
-    - rm -rf .grype-db
+    - rm -rf .grype-db .scan-logs ${MIRROR_STAGING_DIR:+"$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"}
   rules:
-    - if: '$MIRROR_SCAN != "true" && $MIRROR_RESCAN != "true"'
-      when: never
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes:
-        paths:
-          - images.txt
-          - mirror.py
-          - .gitlab-ci.yml
-        compare_to: refs/heads/main
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - !reference [.deployment, rules]
+    - if: '$MIRROR_SCAN == "true" || $MIRROR_RESCAN == "true"'
 
-# One CycloneDX SBOM per pending image digest, for the platform the mirror carries, unless verify brought
-# the one sync kept. Charts hold no packages.
+# One CycloneDX SBOM per image in scan.txt, read from MIRROR_REGISTRY, unless sync brought the one kept
+# for that digest. A Helm chart holds no packages. An image Syft cannot read goes in sbom/missing.txt:
+# send holds it, so it never stops the other images.
 sbom:
   <<: *gate
   image:
     name: $SYFT_IMAGE
     entrypoint: ['']
-  needs: [verify]
+  needs: [sync]
   script:
     - |
       mkdir -p sbom
-      failed=0
-      while read -r source; do
-        case "$source" in http*) echo "chart, no packages to list: $source"; continue ;; esac
-        name="${source%@*}"; digest="${source#*@}"; reference="${name%:*}@$digest"
+      # Syft reads MIRROR_REGISTRY with the account sync uses, and trusts the same CAs.
+      if [ -n "$MIRROR_REGISTRY_USERNAME" ]; then
+        export SYFT_REGISTRY_AUTH_AUTHORITY="$MIRROR_REGISTRY" SYFT_REGISTRY_AUTH_USERNAME="$MIRROR_REGISTRY_USERNAME"
+        export SYFT_REGISTRY_AUTH_PASSWORD="$MIRROR_REGISTRY_PASSWORD"
+      fi
+      if [ -n "$MIRROR_CA_BUNDLE" ]; then export SYFT_REGISTRY_CA_CERT="$MIRROR_CA_BUNDLE"; fi
+      if [ "$MIRROR_REGISTRY_TLS_VERIFY" = false ]; then export SYFT_REGISTRY_INSECURE_SKIP_TLS_VERIFY=true; fi
+      make_sbom() {  # line reference file; a rate limit (429) or dropped connection is tried again 60 s, then 120 s later
+        echo "sbom: $1"
+        error=".scan-logs/$(basename "$3").err"
+        for wait in 60 120 0; do
+          run_image "$SYFT_IMAGE" /syft scan "registry:$2" --platform "${MIRROR_PLATFORM:-linux/amd64}" \
+            -o "cyclonedx-json=$3" 2> "$error" && return 0
+          grep -qiE 'toomanyrequests|429 Too Many|TLS handshake timeout|i/o timeout|connection reset|unexpected EOF|Client.Timeout' "$error" && [ "$wait" -gt 0 ] || break
+          echo "rate limited or network error, trying again in ${wait} s: $1"; sleep "$wait"
+        done
+        rm -f "$3"
+        if grep -q 'application/vnd.cncf.helm' "$error"; then
+          echo "chart, no packages to list: $1"
+        else
+          cat "$error"; grep -F "@${1#*@}" scan.txt >> sbom/missing.txt
+        fi
+      }
+      seen=" "
+      while read -r line; do
+        name="${line%@*}"; digest="${line#*@}"; reference="${name%:*}@$digest"  # by digest, without the tag
         file="sbom/$(echo "$digest" | tr : -).cdx.json"
         if [ -e "$file" ]; then
-          echo "sbom: $source has $file already"
+          echo "sbom: $line has $file already"
           continue
         fi
-        echo "sbom: $source"
-        if ! run_image "$SYFT_IMAGE" /syft scan "registry:$reference" --platform "${MIRROR_PLATFORM:-linux/amd64}" \
-            -o "cyclonedx-json=$file" 2> syft.err; then
-          rm -f "$file"
-          if grep -q 'application/vnd.cncf.helm' syft.err; then
-            echo "chart, no packages to list: $source"
-          elif [ "$MIRROR_RESCAN" = true ]; then  # scan the rest; scan fails on this list at the end
-            cat syft.err; echo "$source" >> sbom/missing.txt
-          else
-            cat syft.err; failed=1
-          fi
-        fi
-      done < pending.txt
-      exit "$failed"
+        case "$seen" in *" $digest "*) echo "sbom: $line shares its digest, one SBOM"; continue ;; esac
+        seen="$seen$digest "
+        start make_sbom "$line" "$reference" "$file"
+      done < scan.txt
+      finish
   artifacts:
-    paths: [sbom/]
+    paths: [scan.txt, sbom/]
     expire_in: 1 week
 
-# A merge request needs this to pass (Pipelines must succeed), and sync waits for it.
+# Exit 3, a warning: some images were blocked or not scanned; they are listed, and send holds only those.
+# Any other failure (no vulnerability database) stops the pipeline, and nothing is sent.
 scan:
   <<: *gate
+  allow_failure:
+    exit_codes: [3]
   image:
     name: $GRYPE_IMAGE
     entrypoint: ['']
@@ -168,50 +209,39 @@ scan:
       run_image "$GRYPE_IMAGE" /grype db status
       export GRYPE_DB_AUTO_UPDATE=false
     - |
-      failed=0
+      : > sbom/blocked.txt
+      grype_one() {  # file digest
+        echo "grype: $(grep -F "@$2" scan.txt | head -n 1) ($1)"
+        run_image "$GRYPE_IMAGE" /grype "sbom:$1" --only-fixed --fail-on "$GRYPE_FAIL_ON" -o table \
+          -o "json=${1%.cdx.json}.grype.json" && return
+        # send holds by digest, so a blocked SBOM with no scan.txt line must stop everything.
+        grep -F "@$2" scan.txt >> sbom/blocked.txt || { echo "no scan.txt line for $1"; echo "$1" >> .scan-logs/unmapped; }
+      }
       for file in sbom/*.cdx.json; do
         [ -e "$file" ] || continue
-        echo "grype: $file"
-        run_image "$GRYPE_IMAGE" /grype "sbom:$file" --only-fixed --fail-on "$GRYPE_FAIL_ON" -o table \
-          -o "json=${file%.cdx.json}.grype.json" || failed=1
+        start grype_one "$file" "$(basename "$file" .cdx.json | sed 's/-/:/')"
       done
-      if [ -s sbom/missing.txt ]; then
-        echo "not scanned, no SBOM could be made:"; cat sbom/missing.txt; failed=1
-      fi
-      exit "$failed"
+      finish
+      if [ -e .scan-logs/unmapped ]; then exit 1; fi
+      if [ -s sbom/blocked.txt ] || [ -s sbom/missing.txt ]; then exit 3; fi
   artifacts:
     when: always
-    paths: [sbom/]
+    paths: [scan.txt, sbom/]
     expire_in: 1 week
 
-# A runner with python3, skopeo and curl. sync copies the catalog into MIRROR_REGISTRY and, with
-# MIRROR_REQUEST_URL, asks the low NiFi to carry what is new. The ledger lives in the package registry.
-# Merge-request validation runs elsewhere, without registry credentials.
-sync:
-  stage: publish
+# The summary a person reads before pressing play on send: one row per image, held or passed, and why each
+# held image is held. It also keeps every SBOM and scan report, held ones included, by digest.
+report:
+  stage: scan
   environment:
     name: mirror-low
     action: prepare
+  image: $PYTHON_IMAGE
   tags: [$MIRROR_JOB_TAG]
-  resource_group: registry-mirror
-  needs:
-    - job: verify
-      artifacts: true  # pending.txt names the image each SBOM belongs to
-      optional: true  # a pipeline without verify still syncs
-    - job: scan
-      artifacts: true
-      optional: true  # absent unless MIRROR_SCAN=true
-  variables:
-    # A CI job has no XDG_RUNTIME_DIR, so skopeo's default auth file is not writable.
-    REGISTRY_AUTH_FILE: '$CI_PROJECT_DIR/.registry-auth.json'
+  needs: [scan]
   script:
-    - python3 mirror.py login
-    - python3 mirror.py sync
-    - |
-      if [ -n "$MIRROR_RESEND_IMAGES" ]; then
-        printf '%s\n' "$MIRROR_RESEND_IMAGES" | python3 mirror.py request -T -
-      fi
-    # Keep each synced image's SBOM and scan report, by digest, for audit.
+    - python3 mirror.py report scan.txt --sbom-dir sbom | tee scan-summary.md
+    # Keep each image's SBOM and scan report, by digest, for audit. verify reads them back next time.
     - |
       for file in sbom/*.json; do
         [ -e "$file" ] || continue
@@ -224,44 +254,119 @@ sync:
     # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD and PROJECT_CREATION_UPLOAD), each image's
     # SBOM also goes to Dependency-Track as project <repository>, version <tag>@<digest>. A failure only warns.
     - |
-      if [ -n "$DTRACK_URL" ] && [ -s pending.txt ]; then
-        while read -r source; do
-          name="${source%@*}"; digest="${source#*@}"; file="sbom/$(echo "$digest" | tr : -).cdx.json"
+      if [ -n "$DTRACK_URL" ]; then
+        while read -r reference; do
+          name="${reference%@*}"; digest="${reference#*@}"; file="sbom/$(echo "$digest" | tr : -).cdx.json"
           [ -e "$file" ] || continue
-          case "${name##*/}" in
-            *:*) repository="${name%:*}"; tag="${name##*:}" ;;
-            *) repository="$name"; tag="untagged" ;;
-          esac
-          repository="${repository#*/}"  # without the registry host
+          repository="${name%:*}"; tag="${name##*:}"; repository="${repository#*/}"  # without the registry host
           if curl --fail-with-body --silent --show-error --output /dev/null --request POST \
               --header "X-Api-Key: $DTRACK_API_KEY" --form autoCreate=true --form "projectName=$repository" \
               --form "projectVersion=$tag@$digest" --form "bom=@$file" "${DTRACK_URL%/}/api/v1/bom"; then
             echo "Dependency-Track: $repository $tag"
           else
-            echo "Dependency-Track upload failed for $source; its SBOM is kept in the package registry"
+            echo "Dependency-Track upload failed for $reference; its SBOM is kept in the package registry"
           fi
-        done < pending.txt
+        done < scan.txt
       fi
+  artifacts:
+    paths: [scan.txt, scan-summary.md, sbom/]
+    expire_in: 1 week
+  rules:
+    - !reference [.deployment, rules]
+    - if: '$MIRROR_SCAN == "true" || $MIRROR_RESCAN == "true"'
+
+# A runner with python3, skopeo and curl. sync copies the catalog into MIRROR_REGISTRY: each image comes
+# from upstream once, and send and NiFi read it from there. It sends nothing itself. With MIRROR_SCAN it
+# lists in scan.txt what scan checks: what it synced and no webhook has sent, or every synced image on a
+# rescan, which copies nothing. The ledger lives in the package registry.
+sync:
+  stage: mirror
+  environment:
+    name: mirror-low
+    action: prepare
+  tags: [$MIRROR_JOB_TAG]
+  resource_group: registry-mirror
+  needs:
+    - job: verify
+      artifacts: false
+      optional: true  # a pipeline without verify still syncs
+  variables:
+    # A CI job has no XDG_RUNTIME_DIR, so skopeo's default auth file is not writable.
+    REGISTRY_AUTH_FILE: '$CI_PROJECT_DIR/.registry-auth.json'
+  script:
+    - python3 mirror.py login
+    # One image that fails is a warning (exit 3), kept until scan.txt is written, so the rest go on.
+    - |
+      status=0
+      if [ "$MIRROR_RESCAN" != true ]; then MIRROR_REQUEST_URL='' python3 mirror.py sync || status=$?; fi
+      if [ "$MIRROR_SCAN" = true ] || [ "$MIRROR_RESCAN" = true ]; then
+        set -- ; if [ "$MIRROR_RESCAN" = true ]; then set -- --all; fi
+        python3 mirror.py pending --synced "$@" --sbom-dir sbom > scan.txt
+        echo "to scan:"; cat scan.txt
+      fi
+      exit "$status"
+  allow_failure:
+    exit_codes: [3]
+  artifacts:
+    paths: [scan.txt, sbom/]
+    expire_in: 1 week
   after_script:
     - rm -rf "$CI_PROJECT_DIR/.registry-auth.json"
   rules:
-    - if: '$CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_PROTECTED != "true"'
-      when: never
-    - if: '$MIRROR_RESCAN == "true"'  # a rescan reports only
-      when: never
-    # A project without a target registry is the source repository, not a deployment: nothing to sync.
-    - if: '$MIRROR_REGISTRY == null'
-      when: never
-    - if: '$MIRROR_REGISTRY == ""'
-      when: never
+    - !reference [.deployment, rules]
     # Every push to the protected default branch: sync is idempotent and copies nothing that is there.
     # A changes rule cannot work here: compare_to the default branch compares it with itself.
     - if: '$CI_PIPELINE_SOURCE =~ /^(schedule|web|api|push)$/'
 
+# Asks the low NiFi to carry every synced image not yet sent, except what scan held, then any images
+# named in MIRROR_RESEND_IMAGES. Held images stay unsent, so the next pipeline scans them again. With
+# MIRROR_SEND_APPROVAL=true it waits for a person to press play after reading the report job's log.
+send:
+  stage: send
+  environment:
+    name: mirror-low
+    action: prepare
+  tags: [$MIRROR_JOB_TAG]
+  resource_group: registry-mirror
+  needs:
+    - job: sync
+      artifacts: false
+    - job: report
+      artifacts: true  # sbom/blocked.txt and sbom/missing.txt
+      optional: true  # absent unless MIRROR_SCAN=true
+  variables:
+    REGISTRY_AUTH_FILE: '$CI_PROJECT_DIR/.registry-auth.json'
+  script:
+    - |
+      if [ -z "$MIRROR_REQUEST_URL" ]; then echo "MIRROR_REQUEST_URL is not set: nothing to send"; exit 0; fi
+    - python3 mirror.py login
+    - |
+      cat sbom/blocked.txt sbom/missing.txt > held.txt 2> /dev/null || true
+      status=0
+      python3 mirror.py request --hold held.txt || status=$?
+      if [ -n "$MIRROR_RESEND_IMAGES" ]; then
+        again=0; printf '%s\n' "$MIRROR_RESEND_IMAGES" | python3 mirror.py request --hold held.txt -T - || again=$?
+        if [ "$status" -eq 0 ] || [ "$again" -eq 1 ]; then status=$again; fi
+      fi
+      exit "$status"
+  allow_failure:
+    exit_codes: [3]
+  after_script:
+    - rm -rf "$CI_PROJECT_DIR/.registry-auth.json"
+  rules:
+    - !reference [.deployment, rules]
+    - if: '$MIRROR_RESCAN == "true"'  # a rescan reports only
+      when: never
+    - if: '$CI_PIPELINE_SOURCE !~ /^(schedule|web|api|push)$/'
+      when: never
+    - if: '$MIRROR_SEND_APPROVAL == "true"'
+      when: manual
+    - when: on_success
+
 # A line written without a digest (no proxy needed to write it) is pinned by Renovate in a merge request;
 # sync skips it until that is merged. The runner project lists this project in its job token allowlist.
 pin:
-  stage: publish
+  stage: mirror
   image: $PYTHON_IMAGE
   tags: [$MIRROR_JOB_TAG]
   needs:

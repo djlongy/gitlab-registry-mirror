@@ -720,6 +720,23 @@ class MirrorTest(MirrorCase):
         self.assertIsInstance(result, mirror.MirrorError)
         slept.assert_not_called()  # any other failure is not retried here
 
+    def test_a_dropped_connection_is_tried_again_a_few_times_then_fails(self):
+        dropped = mock.Mock(returncode=1, stdout=b'', stderr=b'pinging container registry registry-1.docker.io: Get '
+                            b'"https://registry-1.docker.io/v2/": net/http: TLS handshake timeout')
+        result, ran, slept = self.rate_limited(dropped, mock.Mock(returncode=0, stdout=b'{}', stderr=b''))
+        self.assertEqual((result, ran.call_count, slept.call_count), (b'{}', 2, 1))
+        result, ran, slept = self.rate_limited(*[dropped] * 10)
+        self.assertIsInstance(result, mirror.MirrorError)
+        self.assertIn('TLS handshake timeout', str(result))
+        self.assertEqual(ran.call_count, len(mirror.NETWORK_RETRIES) + 1)
+
+    def test_an_empty_image_index_is_named_as_a_wrong_pin(self):
+        empty = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.index.v1+json', 'manifests': []})
+        with mock.patch.dict(os.environ, {'MIRROR_PLATFORM': 'linux/amd64'}), \
+                mock.patch.object(mirror, 'run', return_value=empty.encode()), \
+                self.assertRaisesRegex(mirror.MirrorError, 'lists no images; the pin is wrong'):
+            mirror.platform_digest('docker://docker.io/library/nginx@sha256:' + 'e' * 64, 'sha256:' + 'e' * 64, None)
+
     def test_a_persistent_rate_limit_gives_up_once_the_wait_budget_is_spent(self):
         os.environ['MIRROR_RATE_LIMIT_WAIT'] = '600'
         result, ran, slept = self.rate_limited(*[self.LIMITED] * 50)
@@ -743,7 +760,7 @@ class MirrorTest(MirrorCase):
                     raise mirror.MirrorError('skopeo copy failed: toomanyrequests: You have reached your pull rate limit')
                 real(source, destination, *sides)
             with mock.patch.object(mirror, 'copy', side_effect=limited):
-                self.assertEqual(self.cli('sync'), 1)
+                self.assertEqual(self.cli('sync'), 3)  # a warning: the other image synced
             self.assertEqual(registry.tags, {f'{LOW}/team/db:2': db, f'{LOW}/team/db:2-{db[7:19]}': db})
             ledger = json.loads(self.ledger.read_text())
             self.assertEqual(list(ledger['synced']), ['team/db:2'])
@@ -756,6 +773,50 @@ class MirrorTest(MirrorCase):
                 with self.assertRaises(SystemExit):
                     self.cli('sync')
             self.assertEqual(copied.call_count, 1, 'a usage error stops sync at the first image')
+
+    def test_the_scan_lists_what_sync_put_in_the_registry_and_request_holds_what_it_blocked(self):
+        with Registry(self) as registry:
+            app, db = self.two_images(registry)
+            self.assertEqual(self.cli('sync'), 0)
+            self.assertEqual(self.cli('pending', '--synced'), 0)
+            self.assertEqual(self.out.getvalue(), f'{LOW}/team/app:1.0@{app}\n{LOW}/team/db:2@{db}\n')
+            hold = self.root / 'blocked.txt'
+            hold.write_text(f'{LOW}/team/app:1.0@{app}\n')
+            os.environ['MIRROR_REQUEST_URL'] = 'https://nifi.example.internal:9099/contentListener'
+            with mock.patch.object(mirror, 'notify') as post:
+                self.assertEqual(self.cli('request', '--hold', hold), 3)
+            self.assertEqual([i['repository'] for i in post.call_args[0][1]], ['team/db', 'team/db'])
+            self.assertIn('2 image tag(s) held by the scan, not sent:\n  team/app:1.0\n  team/app:1.0-', self.err.getvalue())
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.assertEqual(self.cli('pending', '--synced'), 0)  # held, so the next pipeline scans it again
+            self.assertEqual(self.out.getvalue(), f'{LOW}/team/app:1.0@{app}\n')
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.assertEqual(self.cli('pending', '--synced', '--all'), 0)
+            self.assertEqual(len(self.out.getvalue().splitlines()), 2)
+
+    def test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held(self):
+        sbom = self.root / 'sbom'
+        sbom.mkdir()
+        held, passed, chart = (f'{LOW}/team/{n}:1@sha256:{c * 64}' for n, c in (('app', 'a'), ('db', 'b'), ('chart', 'c')))
+        listing = self.root / 'scan.txt'
+        listing.write_text(f'{held}\n{passed}\n{chart}\n')
+
+        def match(severity, state='fixed'):
+            return {'vulnerability': {'id': f'CVE-{severity}', 'severity': severity, 'fix': {'state': state, 'versions': ['1.4']}},
+                    'artifact': {'name': 'zlib', 'version': '1.3'}}
+        (sbom / f'sha256-{"a" * 64}.grype.json').write_text(json.dumps({'matches': [match('Critical'), match('High'), match('Critical', 'not-fixed')]}))
+        (sbom / f'sha256-{"b" * 64}.grype.json').write_text(json.dumps({'matches': [match('Medium')]}))
+        (sbom / 'blocked.txt').write_text(held + '\n')
+        self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        text = self.out.getvalue()
+        self.assertIn('## Scan: 2 of 3 image(s) can be sent, 1 held', text)
+        self.assertIn(f'| `{held}` | 1 | 1 | 0 | 0 | held |', text)
+        self.assertIn(f'| `{passed}` | 0 | 0 | 1 | 0 | passed |', text)
+        self.assertIn(f'| `{chart}` | 0 | 0 | 0 | 0 | not scanned (no packages) |', text)
+        self.assertIn(f'- `{held}`: CVE-Critical in zlib 1.3, fixed in 1.4', text)
+        self.assertNotIn('CVE-High in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
 
     def test_export_from_source_reads_upstream_at_the_pin_and_lands_at_the_target(self):
         with Registry(self) as registry:
