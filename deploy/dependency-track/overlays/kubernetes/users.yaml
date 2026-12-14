@@ -1,0 +1,47 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-apiserver
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-frontend
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
+---
+# The alpine image's postgres user.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-postgres
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dependency-track-configure
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534

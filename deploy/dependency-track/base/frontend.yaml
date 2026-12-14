@@ -1,0 +1,69 @@
+---
+# The web UI. The browser calls the API server directly at API_BASE_URL, so the API needs a route or
+# ingress of its own: the overlays expose both.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-frontend
+  labels:
+    app.kubernetes.io/name: dependency-track-frontend
+    app.kubernetes.io/component: frontend
+    app.kubernetes.io/part-of: dependency-track
+  annotations:
+    ignore-check.kube-linter.io/no-read-only-root-fs: "The entrypoint writes static/config.json inside the image."
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dependency-track-frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dependency-track-frontend
+        app.kubernetes.io/component: frontend
+        app.kubernetes.io/part-of: dependency-track
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: frontend
+          image: docker.io/dependencytrack/frontend:5.2.0@sha256:7e68cc134284d6206e813212cf2a20c72f438d76f2094c0f05fd5d5e14602dda
+          ports:
+            - name: http
+              containerPort: 8080
+          # The entrypoint writes this into static/config.json. The overlay sets the real URL.
+          env:
+            - name: API_BASE_URL
+              value: https://dependency-track-api.example.com
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /static/config.json
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dependency-track-frontend
+  labels:
+    app.kubernetes.io/name: dependency-track-frontend
+spec:
+  selector:
+    app.kubernetes.io/name: dependency-track-frontend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

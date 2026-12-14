@@ -1,0 +1,23 @@
+---
+# Plain Kubernetes: Ingresses, and each pod runs as its image's own user, which a cluster that does not
+# assign users needs for runAsNonRoot. Set the hosts, the ingress class if not the default, and the images.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dependency-track
+resources:
+  - ../../base
+  - ingress.yaml
+components:
+  - ../../components/postgres
+patches:
+  - path: users.yaml
+  - path: api-base-url.yaml
+images:
+  - name: docker.io/dependencytrack/apiserver
+    newName: registry.example.com/mirror/dependencytrack--apiserver
+  - name: docker.io/dependencytrack/frontend
+    newName: registry.example.com/mirror/dependencytrack--frontend
+  - name: docker.io/library/postgres
+    newName: registry.example.com/mirror/library--postgres
+  - name: docker.io/library/python
+    newName: registry.example.com/mirror/library--python

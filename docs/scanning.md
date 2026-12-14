@@ -241,6 +241,9 @@ Set the project CI variables `DTRACK_URL` (the API base, for example `https://dt
 `MIRROR_REGISTRY` path without its host), version `<tag>@<digest>`. Dependency-Track keeps checking them
 against new advisories. A failed upload only warns: the SBOM is still in the package registry.
 
+No Dependency-Track yet: [deploy/dependency-track](../deploy/dependency-track/README.md) runs one on OpenShift or
+Kubernetes, behind a proxy if needed, and creates the team whose API key this upload uses.
+
 Behind a proxy, put the Dependency-Track host in `NO_PROXY` when it is inside the network, as with
 `MIRROR_REGISTRY`. Dependency-Track itself needs outbound access to its vulnerability sources (NVD, OSV,
 GitHub Advisories) to find anything: give its server the same proxy, or it reports no findings.

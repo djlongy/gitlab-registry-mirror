@@ -1,0 +1,138 @@
+---
+# Sets Dependency-Track up for the mirror, and is safe to run again (delete the job and re-apply):
+# - replaces the default admin password with the one in the Secret, on the first run;
+# - turns on NVD, OSV (for the ecosystems container images carry), GitHub Advisories and OSS Index when
+#   their tokens are in the Secret, the internal analyser and EPSS;
+# - creates the team "Mirror CI" with what the mirror's report job needs to upload SBOMs. Create its API
+#   key in the UI (Administration > Access Management > Teams) and store it as DTRACK_API_KEY.
+# It talks only to the API server's Service, so it needs no proxy.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dependency-track-configure
+  labels:
+    app.kubernetes.io/name: dependency-track-configure
+    app.kubernetes.io/component: configure
+    app.kubernetes.io/part-of: dependency-track
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dependency-track-configure
+        app.kubernetes.io/component: configure
+        app.kubernetes.io/part-of: dependency-track
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: configure
+          image: docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          command:
+            - python3
+            - -c
+            - |
+              import json, os, time, urllib.error, urllib.parse, urllib.request
+
+              API = "http://dependency-track-apiserver:8080"
+              HEALTH = "http://dependency-track-apiserver:9000/health/ready"
+              USER, PASSWORD = "admin", os.environ["DTRACK_ADMIN_PASSWORD"]
+              # Names as in https://ossf.github.io/osv-schema/#defined-ecosystems
+              OSV_ECOSYSTEMS = ["AlmaLinux", "Alpine", "crates.io", "Debian", "Go", "Maven", "npm", "NuGet",
+                                "PyPI", "Red Hat", "Rocky Linux", "RubyGems", "Ubuntu"]
+              TEAM = "Mirror CI"
+              TEAM_PERMISSIONS = ["BOM_UPLOAD", "PROJECT_CREATION_UPLOAD", "VIEW_PORTFOLIO"]
+              TOKEN = None
+
+              def call(method, path, body=None, form=None, ok=(200, 201, 204, 304)):
+                  data, headers = None, {}
+                  if TOKEN:
+                      headers["Authorization"] = f"Bearer {TOKEN}"
+                  if form is not None:
+                      data = urllib.parse.urlencode(form).encode()
+                      headers["Content-Type"] = "application/x-www-form-urlencoded"
+                  elif body is not None:
+                      data = json.dumps(body).encode()
+                      headers["Content-Type"] = "application/json"
+                  request = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          status, raw = response.status, response.read()
+                  except urllib.error.HTTPError as error:
+                      status, raw = error.code, error.read()
+                  if status not in ok:
+                      raise SystemExit(f"{method} {path}: HTTP {status} {raw[:300]!r}")
+                  return status, (json.loads(raw) if raw.strip()[:1] in (b"{", b"[") else raw.decode())
+
+              def extension(point, name, wanted):
+                  path = f"/api/v2/extension-points/{point}/extensions/{name}/config"
+                  _, current = call("GET", path)
+                  status, _ = call("PUT", path, {"config": {**current["config"], **wanted}})
+                  print(f"  {point}/{name}: {wanted} (HTTP {status})")
+
+              for attempt in range(90):
+                  try:
+                      urllib.request.urlopen(HEALTH, timeout=5).close()
+                      break
+                  except Exception:
+                      time.sleep(10)
+              else:
+                  raise SystemExit("Dependency-Track not ready after 15 minutes")
+
+              status, body = call("POST", "/api/v1/user/login", form={"username": USER, "password": PASSWORD},
+                                  ok=(200, 401))
+              if status == 401:
+                  # A new install: admin/admin, which must be changed before it can log in.
+                  call("POST", "/api/v1/user/forceChangePassword", form={
+                      "username": USER, "password": "admin", "newPassword": PASSWORD, "confirmPassword": PASSWORD})
+                  print("Admin password set from the Secret.")
+                  _, body = call("POST", "/api/v1/user/login", form={"username": USER, "password": PASSWORD})
+              TOKEN = body.strip()
+
+              print("Vulnerability sources and analysers:")
+              _, secrets = call("GET", "/api/v2/secrets")
+              have = {item["name"] for item in secrets["items"]}
+              extension("vuln-data-source", "nvd", {"enabled": True})
+              extension("vuln-data-source", "osv", {"enabled": True, "aliasSyncEnabled": True, "ecosystems": OSV_ECOSYSTEMS})
+              if "GITHUB_TOKEN" in have:
+                  extension("vuln-data-source", "github", {"enabled": True, "aliasSyncEnabled": True, "apiToken": "GITHUB_TOKEN"})
+              else:
+                  print("  vuln-data-source/github: off, no github_advisories_token in the Secret")
+              extension("vuln-analyzer", "internal", {"enabled": True})
+              if "OSSINDEX_TOKEN" in have:
+                  extension("vuln-analyzer", "oss-index", {"enabled": True, "apiToken": "OSSINDEX_TOKEN"})
+              else:
+                  print("  vuln-analyzer/oss-index: left as it is, no ossindex_token in the Secret")
+              call("POST", "/api/v1/configProperty", {"groupName": "vuln-source", "propertyName": "epss.enabled", "propertyValue": "true"})
+              print("  vuln-source/epss.enabled: true")
+
+              _, teams = call("GET", "/api/v1/team?pageSize=100")
+              team = next((t for t in teams if t["name"] == TEAM), None)
+              if team is None:
+                  _, team = call("PUT", "/api/v1/team", {"name": TEAM})
+              granted = {p["name"] for p in team.get("permissions", [])}
+              for permission in sorted(set(TEAM_PERMISSIONS) - granted):
+                  call("POST", f"/api/v1/permission/{permission}/team/{team['uuid']}", ok=(200, 201, 304))
+              print(f"Team {TEAM}: {TEAM_PERMISSIONS}")
+              print("Dependency-Track configured.")
+          env:
+            - name: DTRACK_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: admin_password
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

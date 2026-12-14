@@ -1,0 +1,24 @@
+---
+# OpenShift: Routes with edge TLS, and no runAsUser anywhere, so restricted-v2 assigns each pod a user
+# from the namespace range. Every image keeps the paths it writes writable by group 0.
+# Before applying: set the two hosts here and in api-base-url.yaml, and the images to your mirror.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dependency-track
+resources:
+  - ../../base
+  - routes.yaml
+components:
+  - ../../components/postgres
+patches:
+  - path: api-base-url.yaml
+# Point each image at your mirror's copy; keep the digest.
+images:
+  - name: docker.io/dependencytrack/apiserver
+    newName: registry.example.com/mirror/dependencytrack--apiserver
+  - name: docker.io/dependencytrack/frontend
+    newName: registry.example.com/mirror/dependencytrack--frontend
+  - name: docker.io/library/postgres
+    newName: registry.example.com/mirror/library--postgres
+  - name: docker.io/library/python
+    newName: registry.example.com/mirror/library--python

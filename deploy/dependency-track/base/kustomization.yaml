@@ -1,0 +1,9 @@
+---
+# Dependency-Track 5 without a database: the API server, the UI and the configure job. Add
+# components/postgres for a bundled one, or put an existing database's JDBC URL in the Secret.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - apiserver.yaml
+  - frontend.yaml
+  - configure-job.yaml

@@ -1,0 +1,7 @@
+---
+# A single PostgreSQL for Dependency-Track. Set db_url in the Secret to
+# jdbc:postgresql://dependency-track-postgres:5432/dtrack?reWriteBatchedInserts=true
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - postgres.yaml

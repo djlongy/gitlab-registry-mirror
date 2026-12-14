@@ -1,0 +1,38 @@
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: dependency-track
+  labels:
+    app.kubernetes.io/name: dependency-track-frontend
+spec:
+  host: dependency-track.apps.example.com
+  to:
+    kind: Service
+    name: dependency-track-frontend
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# The browser calls the API directly, and the mirror's report job uploads SBOMs here.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: dependency-track-api
+  labels:
+    app.kubernetes.io/name: dependency-track-apiserver
+  annotations:
+    # A large SBOM upload takes longer than the default 30 s.
+    haproxy.router.openshift.io/timeout: 5m
+spec:
+  host: dependency-track-api.apps.example.com
+  to:
+    kind: Service
+    name: dependency-track-apiserver
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

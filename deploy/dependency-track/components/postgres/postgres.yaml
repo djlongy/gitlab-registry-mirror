@@ -1,0 +1,107 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dependency-track-postgres
+  labels:
+    app.kubernetes.io/name: dependency-track-postgres
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-postgres
+  labels:
+    app.kubernetes.io/name: dependency-track-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: dependency-track
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dependency-track-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dependency-track-postgres
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: dependency-track
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            # The API server's user owns the database: v5 runs DDL at startup and for partitions.
+            - name: POSTGRES_DB
+              value: dtrack
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: db_username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: db_password
+            # A subdirectory: initdb refuses a mount point that holds lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d dtrack"]
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dependency-track-postgres
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dependency-track-postgres
+  labels:
+    app.kubernetes.io/name: dependency-track-postgres
+spec:
+  selector:
+    app.kubernetes.io/name: dependency-track-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

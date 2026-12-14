@@ -1,0 +1,5 @@
+---
+checks:
+  exclude:
+    # DT_SECRET_MANAGEMENT_PROVIDER is a setting whose value is "env", not a secret.
+    - env-var-secret

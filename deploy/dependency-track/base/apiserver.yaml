@@ -1,0 +1,159 @@
+---
+# Dependency-Track 5 API server. It analyses the SBOMs the mirror's report job uploads, and needs outbound
+# access to its vulnerability sources (NVD, OSV, GitHub Advisories): see the proxy patch in the overlays.
+#
+# No runAsUser: OpenShift's restricted-v2 assigns one, and the image keeps /data writable by group 0.
+# The kubernetes overlay sets the image's own user.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dependency-track-data
+  labels:
+    app.kubernetes.io/name: dependency-track-apiserver
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Uploaded BOMs in flight and analysis results. The database holds everything else.
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dependency-track-apiserver
+  labels:
+    app.kubernetes.io/name: dependency-track-apiserver
+    app.kubernetes.io/component: apiserver
+    app.kubernetes.io/part-of: dependency-track
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dependency-track-apiserver
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dependency-track-apiserver
+        app.kubernetes.io/component: apiserver
+        app.kubernetes.io/part-of: dependency-track
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: apiserver
+          image: docker.io/dependencytrack/apiserver:5.2.0@sha256:7411c390182e6e42156ccf2ab033aa9120a1f37b7ce59e8c2da0d77ec23c0a5f
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          # Behind a proxy, a ConfigMap of this name holds DT_HTTP_PROXY_HOST, DT_HTTP_PROXY_PORT and
+          # DT_HTTP_PROXY_EXCLUSIONS (comma separated). Without it the server connects directly.
+          envFrom:
+            - configMapRef:
+                name: dependency-track-proxy
+                optional: true
+          # v5 refuses to start while any ALPINE_DATABASE_* or ALPINE_OIDC_* variable is set: use DT_*.
+          env:
+            - name: DT_DATASOURCE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: db_url
+            - name: DT_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: db_username
+            - name: DT_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: db_password
+            - name: DT_FILE_STORAGE_LOCAL_DIRECTORY
+              value: /data
+            - name: DT_TELEMETRY_SUBMISSION_DEFAULT_ENABLED
+              value: "false"
+            # Integration tokens are managed secrets read from DT_SECRET_<NAME> at startup. Both are optional:
+            # a GitHub token adds GitHub Advisories, an OSS Index token adds that analyser.
+            - name: DT_SECRET_MANAGEMENT_PROVIDER
+              value: env
+            - name: DT_SECRET_GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: github_advisories_token
+                  optional: true
+            - name: DT_SECRET_OSSINDEX_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-track
+                  key: ossindex_token
+                  optional: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 2Gi
+            limits:
+              # The JVM takes 80% of this as heap.
+              memory: 5Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          # The first start creates the schema, which takes a few minutes.
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: management
+            periodSeconds: 30
+            failureThreshold: 60
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: management
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: management
+            periodSeconds: 30
+            failureThreshold: 5
+            timeoutSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dependency-track-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dependency-track-apiserver
+  labels:
+    app.kubernetes.io/name: dependency-track-apiserver
+spec:
+  selector:
+    app.kubernetes.io/name: dependency-track-apiserver
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: management
+      port: 9000
+      targetPort: management
