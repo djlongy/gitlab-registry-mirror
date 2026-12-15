@@ -27,9 +27,6 @@ variables:
   # true turns the scan into a gate, and scans even with MIRROR_SCAN=false: send waits for report and holds
   # each image with a finding at GRYPE_FAIL_ON or worse, or one scan could not read. The rest go.
   MIRROR_VULN_GATE: 'false'
-  # true counts only findings with a fix (Grype --only-fixed). false: an unfixable critical counts too;
-  # accept one in .grype.yaml.
-  GRYPE_ONLY_FIXED: 'false'
   # true: send waits for a person to press play, after reading the report job's summary. false: it sends
   # as soon as the scan allows. A schedule with true waits too.
   MIRROR_SEND_APPROVAL: 'false'
@@ -226,11 +223,15 @@ scan:
       run_image "$GRYPE_IMAGE" /grype db status
       export GRYPE_DB_AUTO_UPDATE=false
     - |
+      # Grype reads these from the environment (run_image forwards GRYPE_*) and each drops findings from
+      # the gate, so a pipeline variable cannot weaken it. A .grype.yaml entry is the only exception.
+      for name in GRYPE_ONLY_FIXED GRYPE_ONLY_NOTFIXED GRYPE_IGNORE_WONTFIX GRYPE_CONFIG; do
+        if env | grep -q "^$name="; then echo "$name is ignored: every finding counts, see docs/scanning.md"; unset "$name"; fi
+      done
       : > sbom/blocked.txt
-      only_fixed=; if [ "$GRYPE_ONLY_FIXED" = true ]; then only_fixed=--only-fixed; fi
       grype_one() {  # file digest
         echo "grype: $(grep -F "@$2" scan.txt | head -n 1) ($1)"
-        run_image "$GRYPE_IMAGE" /grype "sbom:$1" $only_fixed --fail-on "$GRYPE_FAIL_ON" -o table \
+        run_image "$GRYPE_IMAGE" /grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o table \
           -o "json=${1%.cdx.json}.grype.json" && return
         # send holds by digest, so a blocked SBOM with no scan.txt line must stop everything.
         grep -F "@$2" scan.txt >> sbom/blocked.txt || { echo "no scan.txt line for $1"; echo "$1" >> .scan-logs/unmapped; }

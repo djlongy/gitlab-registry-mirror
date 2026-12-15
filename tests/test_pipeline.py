@@ -60,10 +60,14 @@ class PipelineGraph(unittest.TestCase):
         self.assertIn('if [ ! -e sbom/blocked.txt ]; then echo "no sbom/blocked.txt from scan: nothing sent"; exit 1; fi',
                       job(".send"))
 
-    def test_grype_counts_unfixable_findings_unless_grype_only_fixed(self):
-        self.assertIn("GRYPE_ONLY_FIXED: 'false'", PIPELINE)
-        self.assertNotIn(" --only-fixed --fail-on", job("scan"))
-        self.assertIn('if [ "$GRYPE_ONLY_FIXED" = true ]; then only_fixed=--only-fixed; fi', job("scan"))
+    def test_grype_counts_findings_with_and_without_a_fix(self):
+        self.assertNotIn("GRYPE_ONLY_FIXED:", PIPELINE, "no variable to switch findings off")
+        self.assertNotIn("--only-fixed", PIPELINE)
+        for name in ("GRYPE_ONLY_FIXED", "GRYPE_ONLY_NOTFIXED", "GRYPE_IGNORE_WONTFIX", "GRYPE_CONFIG"):
+            self.assertIn(name, job("scan"), f"scan unsets {name}, which Grype reads from the environment")
+        grype_config = (Path(__file__).resolve().parent.parent / ".grype.yaml").read_text()
+        for key in ("only-fixed", "only-notfixed", "ignore-wontfix"):
+            self.assertNotIn(key, grype_config, f".grype.yaml must not set {key}: accept one finding at a time")
 
 
 if __name__ == "__main__":

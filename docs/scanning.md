@@ -36,10 +36,10 @@ With `MIRROR_VULN_GATE=true`, an image with a finding at or above `GRYPE_FAIL_ON
 An image is never held because of another one, and no other user should pull from `MIRROR_REGISTRY`,
 since it holds images before their scan.
 
-`GRYPE_ONLY_FIXED` (default `false`) decides which findings count. `false` counts every finding, so a
-critical with no fix holds its image. `true` counts only findings with a fix (Grype `--only-fixed`), so
-an image is held only when a newer one would help. Accept a single unfixable finding in `.grype.yaml`
-(see [Exceptions](#exceptions)) rather than turning all of them off.
+Every finding counts, whether or not a fixed version exists upstream: Grype reports only what the image
+contains, so the image that carries the fix has no finding and passes. There is no switch to ignore
+findings without a fix. The only way past the gate is an entry for one finding in `.grype.yaml`, with
+its reason, through a merge request (see [Exceptions](#exceptions)).
 
 | Outcome | `sync` | `scan` | `send` (gate off) | `send-gated` (gate on) |
 |---|---|---|---|---|
@@ -55,6 +55,14 @@ A held image stays unsent, so every pipeline scans it again from its kept SBOM. 
 digest, a newer database or an entry in `.grype.yaml` lets it pass. Merge request pipelines do not scan:
 nothing is copied or sent before the merge.
 
+To send held images anyway (an urgent image, or a finding that does not apply to you), run a new
+pipeline from **Build > Pipelines > Run pipeline** with `MIRROR_VULN_GATE` set to `false`. Retrying the
+held job does not help: it runs with the same variables and holds the same images. The new pipeline
+sends every image the gate held, not only the one you need, and its report still lists each finding as
+"sent, the gate would hold it". The variable and who ran the pipeline show on the pipeline page. For a
+finding that will never apply, add it to `.grype.yaml` instead, so later pipelines pass it without a
+person.
+
 ### Examples
 
 ```text
@@ -64,8 +72,8 @@ MIRROR_SCAN=true
 # Gate: hold any image with a critical finding, fixed or not.
 MIRROR_VULN_GATE=true
 
-# Gate at high, only findings a newer image fixes, and a person approves each send.
-MIRROR_VULN_GATE=true  GRYPE_FAIL_ON=high  GRYPE_ONLY_FIXED=true  MIRROR_SEND_APPROVAL=true
+# Gate at high, and a person approves each send.
+MIRROR_VULN_GATE=true  GRYPE_FAIL_ON=high  MIRROR_SEND_APPROVAL=true
 ```
 
 ## What a send means

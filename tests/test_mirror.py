@@ -816,21 +816,21 @@ class MirrorTest(MirrorCase):
 
     def test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held(self):
         listing, sbom, held, passed, chart, unread = self.report_fixture()
-        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true', 'GRYPE_ONLY_FIXED': 'true'}):
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true'}):
             self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
         text = self.out.getvalue()
         self.assertIn('## Scan: 2 of 4 image(s) can be sent, 2 held (1 for findings, 1 not scanned)', text)
-        self.assertIn(f'| `{held}` | 1 | 1 | 0 | 0 | held |', text)
-        self.assertIn(f'| `{passed}` | 0 | 0 | 1 | 0 | passed |', text)
+        self.assertIn(f'| `{held}` | 2 | 1 | 0 | 0 | held |', text)
+        self.assertIn(f'| `{passed}` | 0 | 1 | 1 | 0 | passed |', text)
         self.assertIn(f'| `{chart}` | 0 | 0 | 0 | 0 | not scanned (no packages) |', text)
         self.assertIn(f'| `{unread}` | 0 | 0 | 0 | 0 | held: no SBOM |', text)
         self.assertIn(f'- `{held}`: CVE-Critical-fixed in zlib 1.3, fixed in 1.4', text)
         self.assertNotIn('CVE-High-fixed in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
-        self.assertNotIn('not-fixed', text, 'GRYPE_ONLY_FIXED leaves out findings with no fix')
+        self.assertIn(f'- `{held}`: CVE-Critical-not-fixed in zlib 1.3, no fix', text, 'a finding with no fix holds too')
 
-    def test_report_counts_unfixable_findings_unless_only_fixed_and_holds_nothing_with_the_gate_off(self):
+    def test_report_holds_nothing_with_the_gate_off(self):
         listing, sbom, held, passed, _, unread = self.report_fixture()
-        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': '', 'GRYPE_ONLY_FIXED': ''}):
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': ''}):
             self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
         text = self.out.getvalue()
         self.assertIn('## Scan: 4 image(s) scanned, all sent: MIRROR_VULN_GATE is off. The gate would hold 2 '

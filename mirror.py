@@ -1248,7 +1248,7 @@ SEVERITIES = ("Critical", "High", "Medium", "Low")
 
 def report(listing, directory):
     """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
-    listing (what scan read) with its findings by severity (only fixable ones with GRYPE_ONLY_FIXED) and
+    listing (what scan read) with its findings by severity and
     whether it passed, then each held image's findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports,
     blocked.txt and missing.txt. Without MIRROR_VULN_GATE nothing is held: it says what the gate would hold."""
     directory = Path(directory)
@@ -1258,14 +1258,12 @@ def report(listing, directory):
     blocked, missing = set(lines(directory / "blocked.txt")), set(lines(directory / "missing.txt"))
     level = os.environ.get("GRYPE_FAIL_ON", "critical").strip().capitalize()
     gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES + ("Negligible", "Unknown")
-    only_fixed, gated = env_flag("GRYPE_ONLY_FIXED"), env_flag("MIRROR_VULN_GATE")
+    gated = env_flag("MIRROR_VULN_GATE")
     held_as = "held" if gated else "sent, the gate would hold it"
     rows, details, vulnerable, unread = [], [], 0, 0
     for reference in lines(Path(listing)):
         file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
         found = (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
-        if only_fixed:
-            found = [m for m in found if (m.get("vulnerability", {}).get("fix") or {}).get("state") == "fixed"]
         counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
         if reference in missing:
             result, unread = f"{held_as}: no SBOM", unread + 1
@@ -1287,7 +1285,7 @@ def report(listing, directory):
     else:
         print(f"## Scan: {len(rows)} image(s) scanned, all sent: MIRROR_VULN_GATE is off. "
               f"The gate would hold {held} ({why})\n")
-    print(f"{'Fixable findings' if only_fixed else 'Findings'} by severity. "
+    print(f"Findings by severity. "
           f"An image is {'held' if gated else 'flagged'} at {level} or worse.\n")
     print("| Image | " + " | ".join(SEVERITIES) + " | Result |")
     print("|---|" + "---|" * len(SEVERITIES) + "---|")
