@@ -19,6 +19,7 @@ variables:
   # has copied a new tag. See docs/scanning.md#scanner-images.
   SYFT_IMAGE: 'registry.example.com/mirror/anchore--syft:v1.56.0-debug@sha256:9bea1a6186677711a05ab708cf90269d05fddd5c4dd7f176c6db29043093a1af'
   GRYPE_IMAGE: 'registry.example.com/mirror/anchore--grype:v0.121.1-debug@sha256:f04c46a2e7d4d68c5a0a54f40ac727bd8a885600b4275116558d5f5518531285'
+  SHELLCHECK_IMAGE: 'registry.example.com/mirror/koalaman--shellcheck-alpine@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002'
   GRYPE_FAIL_ON: 'critical'
   # true scans each synced image (Syft SBOM, Grype) and reports it, beside send: a finding or a scan
   # that fails never stops an image. Grype needs its database: grype.anchore.io through the proxy, or a
@@ -79,6 +80,22 @@ verify:
     # What sync copies next (the job token reads the ledger). Each Helm chart in it is downloaded and checked.
     - python3 mirror.py pending
 
+# Every script in scripts/, as SARIF a SonarQube analysis can import. The scripts run in busybox sh:
+# POSIX only. This job runs in its image, so it takes the default (docker) runners, not MIRROR_JOB_TAG,
+# which may name a shell runner.
+shellcheck:
+  stage: verify
+  image: $SHELLCHECK_IMAGE
+  dependencies: []
+  # A finding fails this job as a warning: a SonarQube job that needs its report still runs.
+  allow_failure: true
+  script:
+    - sh scripts/shellcheck.sh shellcheck.sarif
+  artifacts:
+    when: always
+    paths: [shellcheck.sarif]
+    expire_in: 1 week
+
 # The protected default branch of a deployment, the only place a pipeline copies, scans and sends.
 # A project without a target registry is the source repository, not a deployment: nothing to do.
 .deployment:
@@ -95,52 +112,9 @@ verify:
     name: mirror-low
     action: prepare
   tags: [$MIRROR_JOB_TAG]
-  # A docker executor runs the job in the scanner's image; a shell executor has only podman, so
-  # run_image starts the same image through it, with every GRYPE_ and SYFT_ variable. Grype's database
-  # goes in the job directory. For Syft only, the runner's podman login file, when it has one, is mounted
-  # read-only as its Docker config. Grype reads SBOM files and gets no login.
-  before_script:
-    - |
-      export GRYPE_DB_CACHE_DIR="$PWD/.grype-db"
-      run_image() {
-        image=$1; binary=$2; shift 2
-        if [ -x "$binary" ]; then "$binary" "$@"; return; fi
-        login="${REGISTRY_AUTH_FILE:-$HOME/.config/containers/auth.json}"
-        if [ "$binary" = /syft ] && [ -r "$login" ]; then
-          set -- -v "$login:/run/registry-login/config.json:ro" -e DOCKER_CONFIG=/run/registry-login \
-            --entrypoint "$binary" "$image" "$@"
-        else
-          set -- --entrypoint "$binary" "$image" "$@"
-        fi
-        podman run --rm --user 0 -v "$PWD:$PWD:z" ${MIRROR_STAGING_DIR:+-v "$TMPDIR:$TMPDIR:z" -e TMPDIR} \
-          -w "$PWD" -e 'GRYPE_*' -e 'SYFT_*' "$@"
-      }
-      # Syft unpacks each image under TMPDIR, Grype its database: a disk of its own with MIRROR_STAGING_DIR.
-      if [ -n "$MIRROR_STAGING_DIR" ]; then
-        export TMPDIR="$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"; mkdir -p "$TMPDIR"
-      fi
-      # MIRROR_SCAN_JOBS images at once (default 4): a new one starts as soon as any finishes. Each one logs
-      # to a file of its own, printed whole once it ends, so lines from different images never mix.
-      case "${MIRROR_SCAN_JOBS:-4}" in
-        *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
-      esac
-      case "${GRYPE_FAIL_ON:-critical}" in
-        negligible | low | medium | high | critical) ;;
-        *) echo "GRYPE_FAIL_ON must be negligible, low, medium, high or critical, not '$GRYPE_FAIL_ON'"; exit 1 ;;
-      esac
-      mkdir -p .scan-logs; started=0
-      # A file ending .log is an image still running; it becomes .done when it ends. jobs -p cannot count
-      # them: it keeps finished jobs until the shell reports them, and busybox sh has no wait -n.
-      printed() { for log in .scan-logs/*.done; do [ -e "$log" ] || continue; cat "$log"; rm -f "$log"; done; }
-      start() {
-        while [ "$(ls .scan-logs 2> /dev/null | grep -c '\.log$')" -ge "${MIRROR_SCAN_JOBS:-4}" ]; do sleep 1; printed; done
-        log=".scan-logs/$(printf %05d "$started")"
-        : > "$log.log"
-        # The job shell runs with set -e: without the ||, a failed image would never become .done and stall.
-        { "$@" >> "$log.log" 2>&1 < /dev/null || echo "exit $?: $*" >> "$log.log"; mv "$log.log" "$log.done"; } &
-        started=$((started + 1))
-      }
-      finish() { wait; printed; }
+  # The work is in scripts/sbom.sh and scripts/scan.sh, which run the same on a laptop: see docs/scanning.md.
+  # A docker executor runs them in the scanner's image (busybox sh, so `sh scripts/...`); a shell executor
+  # starts that image through podman.
   after_script:
     - rm -rf .grype-db .scan-logs ${MIRROR_STAGING_DIR:+"$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"}
   rules:
@@ -157,44 +131,7 @@ sbom:
     entrypoint: ['']
   needs: [sync]
   script:
-    - |
-      mkdir -p sbom
-      # Syft reads MIRROR_REGISTRY with the account sync uses, and trusts the same CAs.
-      if [ -n "$MIRROR_REGISTRY_USERNAME" ]; then
-        export SYFT_REGISTRY_AUTH_AUTHORITY="$MIRROR_REGISTRY" SYFT_REGISTRY_AUTH_USERNAME="$MIRROR_REGISTRY_USERNAME"
-        export SYFT_REGISTRY_AUTH_PASSWORD="$MIRROR_REGISTRY_PASSWORD"
-      fi
-      if [ -n "$MIRROR_CA_BUNDLE" ]; then export SYFT_REGISTRY_CA_CERT="$MIRROR_CA_BUNDLE"; fi
-      if [ "$MIRROR_REGISTRY_TLS_VERIFY" = false ]; then export SYFT_REGISTRY_INSECURE_SKIP_TLS_VERIFY=true; fi
-      make_sbom() {  # line reference file; a rate limit (429) or dropped connection is tried again 60 s, then 120 s later
-        echo "sbom: $1"
-        error=".scan-logs/$(basename "$3").err"
-        for wait in 60 120 0; do
-          run_image "$SYFT_IMAGE" /syft scan "registry:$2" --platform "${MIRROR_PLATFORM:-linux/amd64}" \
-            -o "cyclonedx-json=$3" 2> "$error" && return 0
-          grep -qiE 'toomanyrequests|429 Too Many|TLS handshake timeout|i/o timeout|connection reset|unexpected EOF|Client.Timeout' "$error" && [ "$wait" -gt 0 ] || break
-          echo "rate limited or network error, trying again in ${wait} s: $1"; sleep "$wait"
-        done
-        rm -f "$3"
-        if grep -q 'application/vnd.cncf.helm' "$error"; then
-          echo "chart, no packages to list: $1"
-        else
-          cat "$error"; grep -F "@${1#*@}" scan.txt >> sbom/missing.txt
-        fi
-      }
-      seen=" "
-      while read -r line; do
-        name="${line%@*}"; digest="${line#*@}"; reference="${name%:*}@$digest"  # by digest, without the tag
-        file="sbom/$(echo "$digest" | tr : -).cdx.json"
-        if [ -e "$file" ]; then
-          echo "sbom: $line has $file already"
-          continue
-        fi
-        case "$seen" in *" $digest "*) echo "sbom: $line shares its digest, one SBOM"; continue ;; esac
-        seen="$seen$digest "
-        start make_sbom "$line" "$reference" "$file"
-      done < scan.txt
-      finish
+    - sh scripts/sbom.sh
   artifacts:
     paths: [scan.txt, sbom/]
     expire_in: 1 week
@@ -213,36 +150,7 @@ scan:
       user: root  # the image runs as uid 65532, which cannot write the job's checkout
   needs: [sbom]
   script:
-    # One database download for every SBOM, and a clear stop when it cannot be had.
-    - |
-      if ! run_image "$GRYPE_IMAGE" /grype db update; then
-        echo "no vulnerability database from ${GRYPE_DB_UPDATE_URL:-https://grype.anchore.io/databases}:" \
-          "allow it through the proxy or host a copy, see docs/scanning.md"
-        exit 1
-      fi
-      run_image "$GRYPE_IMAGE" /grype db status
-      export GRYPE_DB_AUTO_UPDATE=false
-    - |
-      # Grype reads these from the environment (run_image forwards GRYPE_*) and each drops findings from
-      # the gate, so a pipeline variable cannot weaken it. A .grype.yaml entry is the only exception.
-      for name in GRYPE_ONLY_FIXED GRYPE_ONLY_NOTFIXED GRYPE_IGNORE_WONTFIX GRYPE_CONFIG; do
-        if env | grep -q "^$name="; then echo "$name is ignored: every finding counts, see docs/scanning.md"; unset "$name"; fi
-      done
-      : > sbom/blocked.txt
-      grype_one() {  # file digest
-        echo "grype: $(grep -F "@$2" scan.txt | head -n 1) ($1)"
-        run_image "$GRYPE_IMAGE" /grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o table \
-          -o "json=${1%.cdx.json}.grype.json" && return
-        # send holds by digest, so a blocked SBOM with no scan.txt line must stop everything.
-        grep -F "@$2" scan.txt >> sbom/blocked.txt || { echo "no scan.txt line for $1"; echo "$1" >> .scan-logs/unmapped; }
-      }
-      for file in sbom/*.cdx.json; do
-        [ -e "$file" ] || continue
-        start grype_one "$file" "$(basename "$file" .cdx.json | sed 's/-/:/')"
-      done
-      finish
-      if [ -e .scan-logs/unmapped ]; then exit 1; fi
-      if [ -s sbom/blocked.txt ] || [ -s sbom/missing.txt ]; then exit 3; fi
+    - sh scripts/scan.sh
   artifacts:
     when: always
     paths: [scan.txt, sbom/]

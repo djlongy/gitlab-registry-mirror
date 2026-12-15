@@ -1,0 +1,118 @@
+"""scripts/sbom.sh and scripts/scan.sh run with stand-in syft and grype binaries (SYFT_BIN, GRYPE_BIN): what
+each writes, and the exit codes the pipeline's allow_failure and the gate depend on."""
+import os
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+GOOD = "registry.example.com/team/app:1@sha256:" + "a" * 64
+BAD = "registry.example.com/team/db:1@sha256:" + "b" * 64
+GONE = "registry.example.com/team/gone:1@sha256:" + "c" * 64
+CHART = "registry.example.com/team/chart:1@sha256:" + "d" * 64
+
+# syft scan registry:REF ... -o cyclonedx-json=FILE. "gone" cannot be read, "chart" is a Helm chart.
+SYFT = """#!/bin/sh
+for arg; do case $arg in registry:*) ref=${arg#registry:} ;; cyclonedx-json=*) out=${arg#cyclonedx-json=} ;; esac; done
+case $ref in
+  *gone*) echo "GET $ref: MANIFEST_UNKNOWN" >&2; exit 1 ;;
+  *chart*) echo "unsupported media type application/vnd.cncf.helm.config.v1+json" >&2; exit 1 ;;
+esac
+echo '{"bomFormat":"CycloneDX"}' > "$out"
+"""
+# grype db update|status, or grype sbom:FILE ... -o json=OUT. The SBOM of digest bbbb... has a finding.
+GRYPE = """#!/bin/sh
+case $1 in db) [ "$2" = update ] && [ -n "${NO_DB:-}" ] && exit 1; exit 0 ;; esac
+for arg; do case $arg in json=*) out=${arg#json=} ;; esac; done
+echo '{"matches":[]}' > "$out"
+case $1 in *bbbb*) echo "ERROR discovered vulnerabilities at or above the severity threshold" >&2; exit 2 ;; esac
+"""
+
+
+class ScanScripts(unittest.TestCase):
+    def setUp(self):
+        # In the checkout, not /tmp: a runner may mount /tmp noexec, and the stand-ins must run.
+        self.dir = Path(tempfile.mkdtemp(prefix=".e2e-scripts-", dir=SCRIPTS.parent))
+        self.addCleanup(shutil.rmtree, self.dir)
+        for name, body in (("syft", SYFT), ("grype", GRYPE)):
+            (self.dir / name).write_text(textwrap.dedent(body))
+            (self.dir / name).chmod(0o755)
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.dir), "SYFT_BIN": str(self.dir / "syft"),
+                    "GRYPE_BIN": str(self.dir / "grype"), "MIRROR_SCAN_JOBS": "1"}
+
+    def run_script(self, name, *args, **env):
+        return subprocess.run(["sh", str(SCRIPTS / name), *args], cwd=self.dir, env={**self.env, **env},
+                              capture_output=True, text=True, timeout=60)
+
+    def write_list(self, *lines):
+        (self.dir / "scan.txt").write_text("".join(f"{line}\n" for line in lines))
+
+    def test_sbom_writes_one_per_digest_lists_the_unreadable_and_skips_charts(self):
+        self.write_list(GOOD, GOOD.replace(":1@", ":latest@"), GONE, CHART)
+        result = self.run_script("sbom.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(p.name for p in (self.dir / "sbom").glob("*.cdx.json")),
+                         [f"sha256-{'a' * 64}.cdx.json"])
+        self.assertEqual((self.dir / "sbom" / "missing.txt").read_text(), f"{GONE}\n")
+        self.assertIn("shares its digest, one SBOM", result.stdout)
+        self.assertIn("chart, no packages to list", result.stdout)
+
+    def test_sbom_dry_run_scans_nothing(self):
+        self.write_list(GOOD)
+        result = self.run_script("sbom.sh", "-n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(f"would scan: {GOOD}", result.stdout)
+        self.assertEqual(list((self.dir / "sbom").glob("*.cdx.json")), [])
+
+    def test_scan_blocks_by_list_line_and_exits_3_while_a_failed_image_frees_its_slot(self):
+        self.write_list(GOOD, BAD)
+        self.assertEqual(self.run_script("sbom.sh").returncode, 0)
+        result = self.run_script("scan.sh", GRYPE_ONLY_FIXED="true")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual((self.dir / "sbom" / "blocked.txt").read_text(), f"{BAD}\n")
+        self.assertIn("GRYPE_ONLY_FIXED is ignored", result.stdout)
+        self.assertEqual(len(list((self.dir / "sbom").glob("*.grype.json"))), 2)
+
+    def test_scan_exits_3_for_a_missing_sbom_and_0_when_all_pass(self):
+        self.write_list(GOOD, GONE)
+        self.run_script("sbom.sh")
+        self.assertEqual(self.run_script("scan.sh").returncode, 3)
+        (self.dir / "sbom" / "missing.txt").unlink()
+        self.assertEqual(self.run_script("scan.sh").returncode, 0)
+
+    def test_scan_fails_without_a_database_or_a_list_line_for_a_blocked_sbom(self):
+        self.write_list(GOOD, BAD)
+        self.run_script("sbom.sh")
+        result = self.run_script("scan.sh", NO_DB="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no vulnerability database", result.stdout)
+        self.write_list(GOOD)
+        result = self.run_script("scan.sh")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no line in scan.txt", result.stdout)
+
+    def test_a_failed_worker_still_frees_its_slot(self):
+        # With one slot, a worker that fails under set -e must still finish, or the next one waits for ever.
+        common = SCRIPTS / "common.sh"
+        script = (f". '{common}'; set -e; mkdir -p .scan-logs; MIRROR_SCAN_JOBS=1; "
+                  "start false; start echo second; finish")
+        result = subprocess.run(["sh", "-c", script], cwd=self.dir, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("exit 1: false", result.stdout)
+        self.assertIn("second", result.stdout)
+
+    def test_bad_settings_and_usage(self):
+        self.write_list(GOOD)
+        for name in ("sbom.sh", "scan.sh"):
+            self.assertEqual(self.run_script(name, MIRROR_SCAN_JOBS="0").returncode, 1, name)
+            self.assertEqual(self.run_script(name, "-x").returncode, 2, name)
+            self.assertEqual(self.run_script(name, "no-such-list").returncode, 2, name)
+            self.assertIn("Usage:", self.run_script(name, "-h").stdout, name)
+        self.assertEqual(self.run_script("scan.sh", GRYPE_FAIL_ON="severe").returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

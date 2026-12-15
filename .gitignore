@@ -12,3 +12,6 @@ __pycache__/
 .mirror-staging-*
 *.partial
 export/
+shellcheck.sarif
+.scan-logs/
+.grype-db/

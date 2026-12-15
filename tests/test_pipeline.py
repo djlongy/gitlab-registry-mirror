@@ -4,7 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
-PIPELINE = (Path(__file__).resolve().parent.parent / ".gitlab-ci.yml").read_text()
+ROOT = Path(__file__).resolve().parent.parent
+PIPELINE = (ROOT / ".gitlab-ci.yml").read_text()
 
 
 def job(name):
@@ -42,13 +43,14 @@ class PipelineGraph(unittest.TestCase):
         self.assertIn("<<: *gate", job("scan"))
         self.assertIn('[ "$MIRROR_VULN_GATE" = true ]', job("sync"), "sync must write scan.txt for the gate")
 
-    def test_scan_settings_are_checked_before_any_scan_starts(self):
-        before = job(".gate").split("start() {", 1)[0]
-        self.assertIn("MIRROR_SCAN_JOBS must be a whole number", before)
-        self.assertIn("GRYPE_FAIL_ON must be negligible, low, medium, high or critical", before)
+    def test_the_scan_jobs_run_the_scripts_through_sh(self):
+        # The scanner debug images have /busybox/sh and no /bin/sh, so a shebang alone does not run there.
+        self.assertIn("- sh scripts/sbom.sh", job("sbom"))
+        self.assertIn("- sh scripts/scan.sh", job("scan"))
+        self.assertIn("- sh scripts/shellcheck.sh shellcheck.sarif", job("shellcheck"))
 
-    def test_a_failed_image_still_frees_its_worker_slot_under_set_e(self):
-        self.assertIn('|| echo "exit $?: $*" >> "$log.log"; mv "$log.log" "$log.done"; } &', job(".gate"))
+    def test_shellcheck_keeps_its_sarif_report(self):
+        self.assertIn("paths: [shellcheck.sarif]", job("shellcheck"))
 
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")
@@ -63,9 +65,11 @@ class PipelineGraph(unittest.TestCase):
     def test_grype_counts_findings_with_and_without_a_fix(self):
         self.assertNotIn("GRYPE_ONLY_FIXED:", PIPELINE, "no variable to switch findings off")
         self.assertNotIn("--only-fixed", PIPELINE)
+        scan = (ROOT / "scripts" / "scan.sh").read_text()
+        self.assertNotIn("--only-fixed", scan)
         for name in ("GRYPE_ONLY_FIXED", "GRYPE_ONLY_NOTFIXED", "GRYPE_IGNORE_WONTFIX", "GRYPE_CONFIG"):
-            self.assertIn(name, job("scan"), f"scan unsets {name}, which Grype reads from the environment")
-        grype_config = (Path(__file__).resolve().parent.parent / ".grype.yaml").read_text()
+            self.assertIn(name, scan, f"scan.sh unsets {name}, which Grype reads from the environment")
+        grype_config = (ROOT / ".grype.yaml").read_text()
         for key in ("only-fixed", "only-notfixed", "ignore-wontfix"):
             self.assertNotIn(key, grype_config, f".grype.yaml must not set {key}: accept one finding at a time")
 

@@ -224,7 +224,35 @@ Choose one source:
    `grype db status` (which `scan` runs) and at `-v`, and only GitLab's masking keeps the token out of
    the job log.
 
-On a shell runner, `run_image` passes every `GRYPE_` and `SYFT_` variable into the container.
+On a shell runner, `run_tool` (`scripts/common.sh`) passes every `GRYPE_` and `SYFT_` variable into the container.
+
+## Run a stage on your machine
+
+The `sbom` and `scan` jobs are `scripts/sbom.sh` and `scripts/scan.sh`. A job runs one of them and
+nothing else, so a change to a script is tested on a laptop, not by pushing a pipeline. They take the
+same CI/CD variables as environment variables, and the same options:
+
+| Option | Meaning |
+|---|---|
+| `-h` | Usage, with every variable the script reads |
+| `-n` | Dry run: list what would be scanned, start no scanner |
+| `LIST` | The images, one `registry/repository:tag@sha256:...` per line (default `scan.txt`) |
+
+Exit codes: 0 done, 3 some images held (a warning in CI), 1 failed, 2 bad usage. Both write to `sbom/`
+in the current directory. They run Syft and Grype through `podman` or `docker` unless `SYFT_BIN` and
+`GRYPE_BIN` name installed binaries.
+
+```sh
+printf '%s\n' 'docker.io/library/alpine:3.20.3@sha256:1e42bbe2508154c9126d48c2b8a75420c3544343bf86fd041fb7527e017a4b4a' > scan.txt
+SYFT_IMAGE=docker.io/anchore/syft:v1.57.1-debug scripts/sbom.sh
+GRYPE_IMAGE=docker.io/anchore/grype:v0.121.3-debug scripts/scan.sh; echo "exit $?"
+python3 mirror.py report scan.txt --sbom-dir sbom    # the table the report job prints
+```
+
+The scripts are POSIX `sh`, because the scanner images carry only busybox. CI calls them as
+`sh scripts/...` since those images have no `/bin/sh`. `scripts/shellcheck.sh` checks them and writes
+`shellcheck.sarif`, which a SonarQube analysis imports as an external SARIF report: SonarQube has no
+shell analyser of its own. `tests/test_scripts.py` runs both scripts with stand-in Syft and Grype binaries.
 
 ## Closed networks: update checks
 
@@ -242,8 +270,8 @@ where the database comes from. `scan` sets `GRYPE_DB_AUTO_UPDATE=false` itself a
 | Executor | What the runner needs | How `sbom` and `scan` run |
 |---|---|---|
 | docker | Pull access to `SYFT_IMAGE` and `GRYPE_IMAGE` (mirror them into a registry the runner may pull from) | The job runs inside the image and calls `/syft` or `/grype` directly |
-| shell | `podman`, and pull access to the same two images | `run_image` starts the image with `podman run`, mounting the job directory |
-| shell, with the binaries | Syft and Grype installed as `/syft` and `/grype` | `run_image` calls them directly and skips podman |
+| shell | `podman` (or `docker`), and pull access to the same two images | `run_tool` starts the image with `podman run`, mounting the job directory |
+| shell, with the binaries | Syft and Grype installed as `/syft` and `/grype`, or named in `SYFT_BIN` and `GRYPE_BIN` | `run_tool` calls them directly and skips podman |
 | kubernetes (including OpenShift) | Pull access to the same two images, and an image pull secret if the registry needs a login | As docker: the job pod runs the image. Neither job needs root: Syft unpacks under `TMPDIR`, Grype keeps its database in the job directory |
 
 The images are the default because one line in `.gitlab-ci.yml` pins each version for every runner, and
