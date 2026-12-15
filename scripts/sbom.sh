@@ -56,7 +56,7 @@ make_sbom() {
       -o "cyclonedx-json=$3" 2> "$error" && return 0
     grep -qiE 'toomanyrequests|429 Too Many|TLS handshake timeout|i/o timeout|connection reset|unexpected EOF|Client.Timeout' "$error" \
       && [ "$wait" -gt 0 ] || break
-    echo "rate limited or network error, trying again in ${wait} s: $1"
+    echo "rate limited or network error, trying again in ${wait} s: $1" >&2
     sleep "$wait"
   done
   rm -f "$3"
