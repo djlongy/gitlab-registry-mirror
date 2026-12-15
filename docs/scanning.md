@@ -239,8 +239,9 @@ same CI/CD variables as environment variables, and the same options:
 | `LIST` | The images, one `registry/repository:tag@sha256:...` per line (default `scan.txt`) |
 
 Exit codes: 0 done, 3 some images held (a warning in CI), 1 failed, 2 bad usage. Both write to `sbom/`
-in the current directory. They run Syft and Grype through `podman` or `docker` unless `SYFT_BIN` and
-`GRYPE_BIN` name installed binaries.
+in the current directory. Each tool comes from, in order: `SYFT_BIN` / `GRYPE_BIN`, `/syft` / `/grype`
+(the scanner image), `SYFT_IMAGE` / `GRYPE_IMAGE` through `podman` or `docker`, then `syft` / `grype`
+on `PATH`.
 
 ```sh
 printf '%s\n' 'docker.io/library/alpine:3.20.3@sha256:1e42bbe2508154c9126d48c2b8a75420c3544343bf86fd041fb7527e017a4b4a' > scan.txt
@@ -271,7 +272,7 @@ where the database comes from. `scan` sets `GRYPE_DB_AUTO_UPDATE=false` itself a
 |---|---|---|
 | docker | Pull access to `SYFT_IMAGE` and `GRYPE_IMAGE` (mirror them into a registry the runner may pull from) | The job runs inside the image and calls `/syft` or `/grype` directly |
 | shell | `podman` (or `docker`), and pull access to the same two images | `run_tool` starts the image with `podman run`, mounting the job directory |
-| shell, with the binaries | Syft and Grype installed as `/syft` and `/grype`, or named in `SYFT_BIN` and `GRYPE_BIN` | `run_tool` calls them directly and skips podman |
+| shell, with the binaries | Syft and Grype installed. Set `SYFT_BIN=syft` and `GRYPE_BIN=grype` (or full paths) as CI/CD variables; with no podman or docker on the runner, `syft` and `grype` on `PATH` are used without them | `run_tool` calls them directly and skips podman. They run the version installed on the runner, not the one `.gitlab-ci.yml` pins |
 | kubernetes (including OpenShift) | Pull access to the same two images, and an image pull secret if the registry needs a login | As docker: the job pod runs the image. Neither job needs root: Syft unpacks under `TMPDIR`, Grype keeps its database in the job directory |
 
 The images are the default because one line in `.gitlab-ci.yml` pins each version for every runner, and

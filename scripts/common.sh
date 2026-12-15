@@ -42,10 +42,13 @@ check_settings() {
   mkdir -p .scan-logs
 }
 
-# run_tool syft|grype ARGS: the tool from, in order, SYFT_BIN or GRYPE_BIN (a binary you name), /syft or
-# /grype (inside the scanner image, as a docker executor runs the job), or SYFT_IMAGE or GRYPE_IMAGE
-# through podman or docker (a shell executor, or a laptop). The container gets every GRYPE_ and SYFT_
-# variable, the working directory, and for Syft only the registry login file, read-only.
+# run_tool syft|grype ARGS: the tool from, in order,
+#   1. SYFT_BIN or GRYPE_BIN: a path, or a name on PATH (SYFT_BIN=syft), on a runner with them installed
+#   2. /syft or /grype: inside the scanner image, as a docker executor runs the job
+#   3. SYFT_IMAGE or GRYPE_IMAGE through podman or docker: a shell executor, or a laptop
+#   4. syft or grype on PATH, when there is no podman or docker
+# Only 2 and 3 run the version .gitlab-ci.yml pins. The container gets every GRYPE_ and SYFT_ variable,
+# the working directory, and for Syft only the registry login file, read-only.
 run_tool() {
   tool=$1
   shift
@@ -60,7 +63,11 @@ run_tool() {
     return
   fi
   engine=$(command -v podman || command -v docker) || {
-    echo "no /$tool, $(echo "$tool" | tr '[:lower:]' '[:upper:]')_BIN, podman or docker to run $tool"
+    if command -v "$tool" > /dev/null; then
+      "$tool" "$@"
+      return
+    fi
+    echo "no $(echo "$tool" | tr '[:lower:]' '[:upper:]')_BIN, /$tool, podman, docker or $tool on PATH to run $tool"
     return 1
   }
   if [ -z "$image" ]; then echo "$(echo "$tool" | tr '[:lower:]' '[:upper:]')_IMAGE is not set"; return 1; fi

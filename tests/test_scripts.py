@@ -94,6 +94,23 @@ class ScanScripts(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("no line in scan.txt", result.stdout)
 
+    def test_installed_tools_on_path_run_without_podman_or_docker(self):
+        # A shell runner with syft and grype installed and no container engine: no SYFT_BIN or GRYPE_BIN.
+        tools = self.dir / "tools"
+        tools.mkdir()
+        for name in ("sh", "cat", "grep", "sed", "tr", "find", "wc", "mkdir", "rm", "mv", "sleep", "basename",
+                     "head", "env", "dirname", "id"):
+            (tools / name).symlink_to(shutil.which(name))
+        for name in ("syft", "grype"):
+            (tools / name).symlink_to(self.dir / name)
+        env = {"PATH": str(tools), "HOME": str(self.dir), "MIRROR_SCAN_JOBS": "1"}
+        self.write_list(GOOD, BAD)
+        for name, code in (("sbom.sh", 0), ("scan.sh", 3)):
+            result = subprocess.run([str(tools / "sh"), str(SCRIPTS / name)], cwd=self.dir, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertEqual((self.dir / "sbom" / "blocked.txt").read_text(), f"{BAD}\n")
+
     def test_a_failed_worker_still_frees_its_slot(self):
         # With one slot, a worker that fails under set -e must still finish, or the next one waits for ever.
         common = SCRIPTS / "common.sh"
