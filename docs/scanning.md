@@ -1,39 +1,90 @@
 # SBOM and vulnerability scan
 
-With `MIRROR_SCAN=true`, every image goes through four stages on the protected default branch:
+Two settings decide what the scan does. Both are CI/CD variables, set on the project or when running a
+pipeline.
+
+| `MIRROR_SCAN` | `MIRROR_VULN_GATE` | What runs | What is sent |
+|---|---|---|---|
+| `false` (default) | `false` (default) | `sync`, `send` | Every synced image |
+| `true` | `false` | `sync`, `send`, and beside them `sbom`, `scan`, `report` | Every synced image, without waiting for the scan. The scan only reports |
+| any | `true` | `sync`, `sbom`, `scan`, `report`, then `send-gated` | Every synced image except those the scan blocked or could not read |
+
+`MIRROR_VULN_GATE=true` always scans, so `MIRROR_SCAN=false` cannot switch a gate off by accident.
 
 | Stage | Job | What it does |
 |---|---|---|
 | mirror | `sync` | Copies the catalog into `MIRROR_REGISTRY` and lists in `scan.txt` what it synced and no webhook has sent |
 | scan | `sbom`, `scan` | A CycloneDX SBOM (Syft) and a vulnerability scan (Grype) of each image in `scan.txt`, read from `MIRROR_REGISTRY` |
-| scan | `report` | Prints the summary table, and keeps every SBOM and scan report |
-| send | `send` | Asks the low NiFi to carry every image that passed. With `MIRROR_SEND_APPROVAL=true` it waits for a person to press play |
+| scan | `report` | Prints the summary table, keeps every SBOM and scan report, uploads SBOMs to Dependency-Track |
+| send | `send` (gate off) | Needs only `sync`. Runs at the same time as the scan, so a slow or failed scan never delays or stops it |
+| send | `send-gated` (gate on) | Needs `report`. Asks the low NiFi to carry every image that passed |
+
+GitLab cannot change a job's `needs` from a variable, so the two send jobs share one template and their
+rules make sure exactly one of them runs. With `MIRROR_SEND_APPROVAL=true` either one waits for a person
+to press play.
 
 Each image is downloaded from upstream once, by `sync`. Syft and NiFi both read the copy in
-`MIRROR_REGISTRY`, which `sync` leaves alone when its digest already matches.
+`MIRROR_REGISTRY`, which `sync` leaves alone when its digest already matches. Copies run one at a time:
+`sync` and the send jobs share a `resource_group`, and parallel copies would only meet upstream rate
+limits sooner.
 
-An image with a finding at or above `GRYPE_FAIL_ON` (default `critical`) that has a fix is held: it stays
-in `MIRROR_REGISTRY` but `send` leaves it out and sends every other image. An image is never held because
-of another one, and no other user should pull from `MIRROR_REGISTRY`, since it holds images before their
-scan.
+## The gate
 
-| Outcome | `sync` | `scan` | `send` |
-|---|---|---|---|
-| Every image passes | passed | passed | sends them all |
-| Some images blocked, or no SBOM could be made | passed | passed with warnings (exit 3) | sends the rest, passed with warnings (exit 3), lists what it held |
-| One image cannot be copied (after its retries) | passed with warnings (exit 3) | scans the rest | sends the rest |
-| No vulnerability database, or another job error | | failed | does not run |
+With `MIRROR_VULN_GATE=true`, an image with a finding at or above `GRYPE_FAIL_ON` (default `critical`;
+`negligible`, `low`, `medium`, `high` or `critical`) is held: it stays in `MIRROR_REGISTRY` but
+`send-gated` leaves it out and sends every other image. An image whose SBOM could not be made is held too.
+An image is never held because of another one, and no other user should pull from `MIRROR_REGISTRY`,
+since it holds images before their scan.
+
+`GRYPE_ONLY_FIXED` (default `false`) decides which findings count. `false` counts every finding, so a
+critical with no fix holds its image. `true` counts only findings with a fix (Grype `--only-fixed`), so
+an image is held only when a newer one would help. Accept a single unfixable finding in `.grype.yaml`
+(see [Exceptions](#exceptions)) rather than turning all of them off.
+
+| Outcome | `sync` | `scan` | `send` (gate off) | `send-gated` (gate on) |
+|---|---|---|---|---|
+| Every image passes | passed | passed | sends them all | sends them all |
+| Some images blocked, or no SBOM could be made | passed | passed with warnings (exit 3) | sends them all | sends the rest, passed with warnings (exit 3), lists what it held |
+| One image cannot be copied (after its retries) | passed with warnings (exit 3) | scans the rest | sends the rest | sends the rest |
+| No vulnerability database, or another scan error | passed | failed | sends them all; the failed job shows nothing was scanned | does not run, nothing is sent |
+
+A pipeline with a warning (exit 3) is a partial success: open the job and read which images it names. A
+failed job is a setup problem (no database, a bad setting) and affects every image.
 
 A held image stays unsent, so every pipeline scans it again from its kept SBOM. It is sent once a new
 digest, a newer database or an entry in `.grype.yaml` lets it pass. Merge request pipelines do not scan:
 nothing is copied or sent before the merge.
 
+### Examples
+
+```text
+# Report only: scan everything, send everything, read the findings in report or Dependency-Track.
+MIRROR_SCAN=true
+
+# Gate: hold any image with a critical finding, fixed or not.
+MIRROR_VULN_GATE=true
+
+# Gate at high, only findings a newer image fixes, and a person approves each send.
+MIRROR_VULN_GATE=true  GRYPE_FAIL_ON=high  GRYPE_ONLY_FIXED=true  MIRROR_SEND_APPROVAL=true
+```
+
+## What a send means
+
+The low side cannot see the high side. `send` records an image as sent once the low NiFi accepts the
+webhook request (HTTP 2xx). That proves NiFi took the request, not that the image reached the high
+registry, and nothing here asks the high side. A failed post only warns and records nothing, so the next
+pipeline asks again. To send an image again, for example after the high side lost it, run the pipeline
+with `MIRROR_RESEND_IMAGES` (one image per line) or `MIRROR_RESEND_ALL=true`. A resend is not scanned
+again: `scan.txt` lists only images not yet sent.
+
 ## Approving the send
 
-Set `MIRROR_SEND_APPROVAL=true` (a CI/CD variable, or when running the pipeline) and `send` becomes a manual
-job. Open the `report` job's log: it lists each image with its fixable findings by severity, `passed` or
-`held`, and the CVEs behind each hold. Then press play on `send`. The same summary is the job artifact
-`scan-summary.md`. A scheduled pipeline waits for the click too, so leave it `false` where nobody watches.
+Set `MIRROR_SEND_APPROVAL=true` (a CI/CD variable, or when running the pipeline) and the send job becomes
+a manual job. Open the `report` job's log: it lists each image with its findings by severity, `passed` or
+`held`, and the CVEs behind each hold. Then press play. The same summary is the job artifact
+`scan-summary.md`. With the gate off, `report` may still be running when send is ready: wait for it if
+you want to read it first. A scheduled pipeline waits for the click too, so leave it `false` where nobody
+watches.
 
 ## What is scanned
 
@@ -46,9 +97,9 @@ job. Open the `report` job's log: it lists each image with its fixable findings 
 - **Failures:** `scan` scans every SBOM and names each image in the log. `sbom` tries an image again twice
   (60 s, then 120 s) when the registry answers with a rate limit (429) or the connection drops (TLS
   handshake timeout, i/o timeout, reset).
-- **In parallel:** `sbom` and `scan` each check `MIRROR_SCAN_JOBS` images at once (default 4). Each
-  image's log is printed whole when its batch ends. Raise it on a large runner, and lower it when Syft runs
-  out of disk or memory.
+- **In parallel:** `sbom` and `scan` each keep `MIRROR_SCAN_JOBS` images running (default 4): the next
+  image starts as soon as one finishes. Each image's log is printed whole when it ends, so lines from
+  different images never mix. Raise it on a large runner, and lower it when Syft runs out of disk or memory.
 - **Disk:** Syft unpacks each image under `TMPDIR`, and Grype its database. Set `MIRROR_STAGING_DIR` to a
   large disk when the runner's `/tmp` is small: both jobs then use `$MIRROR_STAGING_DIR/scan-<job id>`,
   removed after the job.
@@ -65,7 +116,7 @@ ships: Renovate's bump makes it unnecessary, and an empty list is the normal sta
 | Where | What | How long |
 |---|---|---|
 | Job artifacts of `sbom`, `scan` and `report` | `sbom/sha256-<hex>.cdx.json`, `sbom/sha256-<hex>.grype.json`, `scan-summary.md` | 1 week |
-| Job artifacts of `scan` | `sbom/blocked.txt` (images that failed the gate), `sbom/missing.txt` (no SBOM could be made). `send` holds both | 1 week |
+| Job artifacts of `scan` | `sbom/blocked.txt` (images with a finding at `GRYPE_FAIL_ON`), `sbom/missing.txt` (no SBOM could be made). `send-gated` holds both | 1 week |
 | Package registry, package `registry-mirror-sbom`, version `sha256-<hex>` | The same files, uploaded by `report`, held images included | Until deleted |
 
 Find them under **Deploy > Package registry**. Nothing is uploaded when `scan` fails, because `report`
@@ -236,10 +287,10 @@ affected.
 ## Dependency-Track
 
 Set the project CI variables `DTRACK_URL` (the API base, for example `https://dtrack-api.example.com`) and
-`DTRACK_API_KEY` (masked, a key with `BOM_UPLOAD` and `PROJECT_CREATION_UPLOAD`). With `MIRROR_SCAN=true`,
+`DTRACK_API_KEY` (masked, a key with `BOM_UPLOAD` and `PROJECT_CREATION_UPLOAD`). Whenever the scan runs,
 `report` then also sends each scanned image's SBOM to Dependency-Track as project `<repository>` (the
 `MIRROR_REGISTRY` path without its host), version `<tag>@<digest>`. Dependency-Track keeps checking them
-against new advisories. A failed upload only warns: the SBOM is still in the package registry.
+against new advisories. A failed upload only warns: the SBOM is still in the package registry, and nothing is held for it.
 
 No Dependency-Track yet: [dependency-track-deploy](https://github.com/djlongy/dependency-track-deploy) runs one on
 OpenShift or Kubernetes, behind a proxy if needed, and creates the team whose API key this upload uses.

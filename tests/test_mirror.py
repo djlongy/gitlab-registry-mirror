@@ -796,27 +796,56 @@ class MirrorTest(MirrorCase):
             self.assertEqual(self.cli('pending', '--synced', '--all'), 0)
             self.assertEqual(len(self.out.getvalue().splitlines()), 2)
 
-    def test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held(self):
+    def report_fixture(self):
         sbom = self.root / 'sbom'
         sbom.mkdir()
-        held, passed, chart = (f'{LOW}/team/{n}:1@sha256:{c * 64}' for n, c in (('app', 'a'), ('db', 'b'), ('chart', 'c')))
+        held, passed, chart, unread = (f'{LOW}/team/{n}:1@sha256:{c * 64}'
+                                       for n, c in (('app', 'a'), ('db', 'b'), ('chart', 'c'), ('broken', 'd')))
         listing = self.root / 'scan.txt'
-        listing.write_text(f'{held}\n{passed}\n{chart}\n')
+        listing.write_text(f'{held}\n{passed}\n{chart}\n{unread}\n')
 
         def match(severity, state='fixed'):
-            return {'vulnerability': {'id': f'CVE-{severity}', 'severity': severity, 'fix': {'state': state, 'versions': ['1.4']}},
+            return {'vulnerability': {'id': f'CVE-{severity}-{state}', 'severity': severity,
+                                      'fix': {'state': state, 'versions': ['1.4'] if state == 'fixed' else []}},
                     'artifact': {'name': 'zlib', 'version': '1.3'}}
         (sbom / f'sha256-{"a" * 64}.grype.json').write_text(json.dumps({'matches': [match('Critical'), match('High'), match('Critical', 'not-fixed')]}))
-        (sbom / f'sha256-{"b" * 64}.grype.json').write_text(json.dumps({'matches': [match('Medium')]}))
+        (sbom / f'sha256-{"b" * 64}.grype.json').write_text(json.dumps({'matches': [match('Medium'), match('High', 'wont-fix')]}))
         (sbom / 'blocked.txt').write_text(held + '\n')
-        self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        (sbom / 'missing.txt').write_text(unread + '\n')
+        return listing, sbom, held, passed, chart, unread
+
+    def test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held(self):
+        listing, sbom, held, passed, chart, unread = self.report_fixture()
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true', 'GRYPE_ONLY_FIXED': 'true'}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
         text = self.out.getvalue()
-        self.assertIn('## Scan: 2 of 3 image(s) can be sent, 1 held', text)
+        self.assertIn('## Scan: 2 of 4 image(s) can be sent, 2 held (1 for findings, 1 not scanned)', text)
         self.assertIn(f'| `{held}` | 1 | 1 | 0 | 0 | held |', text)
         self.assertIn(f'| `{passed}` | 0 | 0 | 1 | 0 | passed |', text)
         self.assertIn(f'| `{chart}` | 0 | 0 | 0 | 0 | not scanned (no packages) |', text)
-        self.assertIn(f'- `{held}`: CVE-Critical in zlib 1.3, fixed in 1.4', text)
-        self.assertNotIn('CVE-High in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
+        self.assertIn(f'| `{unread}` | 0 | 0 | 0 | 0 | held: no SBOM |', text)
+        self.assertIn(f'- `{held}`: CVE-Critical-fixed in zlib 1.3, fixed in 1.4', text)
+        self.assertNotIn('CVE-High-fixed in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
+        self.assertNotIn('not-fixed', text, 'GRYPE_ONLY_FIXED leaves out findings with no fix')
+
+    def test_report_counts_unfixable_findings_unless_only_fixed_and_holds_nothing_with_the_gate_off(self):
+        listing, sbom, held, passed, _, unread = self.report_fixture()
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': '', 'GRYPE_ONLY_FIXED': ''}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        text = self.out.getvalue()
+        self.assertIn('## Scan: 4 image(s) scanned, all sent: MIRROR_VULN_GATE is off. The gate would hold 2 '
+                      '(1 for findings, 1 not scanned)', text)
+        self.assertIn(f'| `{held}` | 2 | 1 | 0 | 0 | sent, the gate would hold it |', text)
+        self.assertIn(f'| `{passed}` | 0 | 1 | 1 | 0 | passed |', text)
+        self.assertIn(f'| `{unread}` | 0 | 0 | 0 | 0 | sent, the gate would hold it: no SBOM |', text)
+        self.assertIn(f'- `{held}`: CVE-Critical-not-fixed in zlib 1.3, no fix', text)
+        self.assertIn('### Why each flagged image is flagged', text)
+
+    def test_report_explains_a_negligible_gate_with_every_finding(self):
+        listing, sbom, held, *_ = self.report_fixture()
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true', 'GRYPE_FAIL_ON': 'negligible'}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        self.assertIn(f'- `{held}`: CVE-High-fixed in zlib 1.3, fixed in 1.4', self.out.getvalue())
 
     def test_export_from_source_reads_upstream_at_the_pin_and_lands_at_the_target(self):
         with Registry(self) as registry:

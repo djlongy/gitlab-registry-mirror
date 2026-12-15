@@ -1248,42 +1248,53 @@ SEVERITIES = ("Critical", "High", "Medium", "Low")
 
 def report(listing, directory):
     """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
-    listing (what scan read) with its fixable findings by severity and whether it passed, then each held
-    image's fixable findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports, blocked.txt and missing.txt."""
+    listing (what scan read) with its findings by severity (only fixable ones with GRYPE_ONLY_FIXED) and
+    whether it passed, then each held image's findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports,
+    blocked.txt and missing.txt. Without MIRROR_VULN_GATE nothing is held: it says what the gate would hold."""
     directory = Path(directory)
 
     def lines(file):
         return [line.strip() for line in file.read_text().splitlines() if line.strip()] if file.exists() else []
     blocked, missing = set(lines(directory / "blocked.txt")), set(lines(directory / "missing.txt"))
     level = os.environ.get("GRYPE_FAIL_ON", "critical").strip().capitalize()
-    gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES
-    rows, details, held = [], [], 0
+    gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES + ("Negligible", "Unknown")
+    only_fixed, gated = env_flag("GRYPE_ONLY_FIXED"), env_flag("MIRROR_VULN_GATE")
+    held_as = "held" if gated else "sent, the gate would hold it"
+    rows, details, vulnerable, unread = [], [], 0, 0
     for reference in lines(Path(listing)):
         file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
         found = (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
-        fixable = [m for m in found if (m.get("vulnerability", {}).get("fix") or {}).get("state") == "fixed"]
-        counts = [sum(m["vulnerability"].get("severity") == severity for m in fixable) for severity in SEVERITIES]
+        if only_fixed:
+            found = [m for m in found if (m.get("vulnerability", {}).get("fix") or {}).get("state") == "fixed"]
+        counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
         if reference in missing:
-            result = "held: no SBOM"
+            result, unread = f"{held_as}: no SBOM", unread + 1
         elif reference in blocked:
-            result = "held"
+            result, vulnerable = held_as, vulnerable + 1
             details += [f"- `{reference}`: {m['vulnerability'].get('id')} in {m.get('artifact', {}).get('name')} "
-                        f"{m.get('artifact', {}).get('version')}, fixed in "
-                        f"{', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
-                        for m in fixable if m["vulnerability"].get("severity") in gate]
+                        f"{m.get('artifact', {}).get('version')}, "
+                        + (f"fixed in {', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
+                           if (m["vulnerability"].get("fix") or {}).get("state") == "fixed" else "no fix")
+                        for m in found if m["vulnerability"].get("severity") in gate]
         elif file.exists():
             result = "passed"
         else:
             result = "not scanned (no packages)"
-        held += result.startswith("held")
         rows.append(f"| `{reference}` | " + " | ".join(map(str, counts)) + f" | {result} |")
-    print(f"## Scan: {len(rows) - held} of {len(rows)} image(s) can be sent, {held} held\n")
-    print(f"Fixable findings by severity. An image is held at {level} or worse.\n")
+    held, why = vulnerable + unread, f"{vulnerable} for findings, {unread} not scanned"
+    if gated:
+        print(f"## Scan: {len(rows) - held} of {len(rows)} image(s) can be sent, {held} held ({why})\n")
+    else:
+        print(f"## Scan: {len(rows)} image(s) scanned, all sent: MIRROR_VULN_GATE is off. "
+              f"The gate would hold {held} ({why})\n")
+    print(f"{'Fixable findings' if only_fixed else 'Findings'} by severity. "
+          f"An image is {'held' if gated else 'flagged'} at {level} or worse.\n")
     print("| Image | " + " | ".join(SEVERITIES) + " | Result |")
     print("|---|" + "---|" * len(SEVERITIES) + "---|")
     print("\n".join(rows))
     if details:
-        print("\n### Why each held image is held\n\n" + "\n".join(details))
+        print(f"\n### Why each {'held' if gated else 'flagged'} image is {'held' if gated else 'flagged'}\n\n"
+              + "\n".join(details))
 
 
 def pending(path, ledger_file, everything=False, sbom_dir=None):
@@ -2184,7 +2195,7 @@ def build_parser():
                          help="images in MIRROR_REGISTRY not yet sent, as registry/repo:tag@digest: what the pipeline scans")
     waiting.add_argument("--sbom-dir", type=Path, metavar="DIR",
                          help="download into DIR each listed image's SBOM that the sync job kept")
-    summary = command("report", "print the scan of LIST as a Markdown table: fixable findings per image, held or passed",
+    summary = command("report", "print the scan of LIST as a Markdown table: findings per image, held or passed",
                       "  {prog} report scan.txt --sbom-dir sbom | tee scan-summary.md")
     summary.add_argument("listing", type=Path, metavar="LIST", help="what scan read: registry/repo:tag@digest per line")
     summary.add_argument("--sbom-dir", type=Path, metavar="DIR", default=Path("sbom"),

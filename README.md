@@ -62,7 +62,7 @@ export MIRROR_REQUEST_URL=https://nifi-low.example.internal/image-transfer-webho
 python3 mirror.py sync              # copy images.txt into MIRROR_REGISTRY, then request what is new from NiFi
 ```
 
-The low NiFi pulls each requested image from `MIRROR_REGISTRY` and carries it to the high registry. The pipeline runs `sync`, then `request` in a job of its own (`send`), with the [scan](docs/scanning.md) and an optional approval between them. A line pushed without its digest gets a Renovate merge request that pins it: setup in [docs/renovate-pinning.md](docs/renovate-pinning.md).
+The low NiFi pulls each requested image from `MIRROR_REGISTRY` and carries it to the high registry. The pipeline runs `sync`, then `request` in a job of its own (`send`), with an optional approval between them. The [scan](docs/scanning.md) runs beside `send` and reports, or with `MIRROR_VULN_GATE=true` holds what fails it. A line pushed without its digest gets a Renovate merge request that pins it: setup in [docs/renovate-pinning.md](docs/renovate-pinning.md).
 
 ### Add a Helm chart
 
@@ -94,7 +94,7 @@ Global flags go before the command: `--catalog FILE` (default `images.txt`), `--
 | `add SOURCE TARGET` or `add -T FILE` | low | Resolves `registry/repo:tag` to its digest and adds the line to `images.txt`, one image or every image a list file names | `-T FILE` (repeatable, `-` is stdin), `--prefix PATH` |
 | `list` | low | Validates and lists the catalog | none |
 | `pending` | low | Lists catalog sources `sync` has not copied yet. `--synced`: images in `MIRROR_REGISTRY` not yet sent, as `registry/repo:tag@digest`, what the pipeline scans | `--all`, `--synced`, `--sbom-dir DIR` |
-| `report LIST` | low | Prints the scan of `LIST` as a Markdown table: fixable findings per image, held or passed, and why each held image is held | `--sbom-dir DIR` |
+| `report LIST` | low | Prints the scan of `LIST` as a Markdown table: findings per image, held or passed, and why each held image is held | `--sbom-dir DIR` |
 | `check FILE...` | low | Fails when a Containerfile or manifest uses an image the catalog lacks; `-` reads stdin | none |
 | `sync` | low | Copies every catalog image into `MIRROR_REGISTRY` at its pinned digest. Each tag also gets a digest tag that never moves, `<tag>-<first 12 hex of the digest>` (the platform image's digest with `MIRROR_PLATFORM`), so when upstream rebuilds a tag the old image stays tagged, safe from garbage collection. `request`, `export` and `import` carry it with its tag. An image that fails does not stop the rest: exit 3 when some synced | `-n`, `--dry-run` |
 | `export IMAGE...` or `export --all` | low | Writes the named images, or every synced catalog image, to `NAME.tar` and `NAME.tar.sha256` | `--all`, `-T FILE` (`images.txt` lines work), `-o NAME.tar` or `-o -`, `--max-size SIZE`, `--staging-dir DIR`, `--rewrite-base-path ORG` or `--strip-components N`, `-n` |
@@ -123,9 +123,9 @@ A flag wins over its variable.
 | Optional | `MIRROR_REWRITE_BASE_PATH`, `MIRROR_STRIP_COMPONENTS` | none | Change the path on `export` or `import`: swap the first segment, or drop the first N (an integer). The NiFi processors keep their own boolean Strip Base Path property |
 | Webhook | `MIRROR_REQUEST_URL`, `MIRROR_REQUEST_TOKEN`, `MIRROR_REQUEST_CA_BUNDLE` | none | Where `sync` and `request` post the request for NiFi to pull images. Unset: `sync` only copies. Token sent as `Authorization: Bearer` |
 | Resend | `MIRROR_RESEND_IMAGES`, `MIRROR_RESEND_ALL` | none, `false` | Send these images again, or every synced image, as [above](#send-a-batch-again). `MIRROR_RESEND_ALL` also applies to `sync`, `request` and `export` by hand |
-| Pipeline | `MIRROR_SCAN`, `GRYPE_FAIL_ON`, `MIRROR_SCAN_JOBS`, `MIRROR_SEND_APPROVAL`, `MIRROR_JOB_TAG` | `false`, `critical`, `4`, `false`, any runner | The Syft and Grype gate between `sync` and `send`, its threshold, how many images it checks at once, whether `send` waits for a person, the runner tag. See [docs/scanning.md](docs/scanning.md) |
+| Pipeline | `MIRROR_SCAN`, `MIRROR_VULN_GATE`, `GRYPE_FAIL_ON`, `GRYPE_ONLY_FIXED`, `MIRROR_SCAN_JOBS`, `MIRROR_SEND_APPROVAL`, `MIRROR_JOB_TAG` | `false`, `false`, `critical`, `false`, `4`, `false`, any runner | Scan and report beside `send`; or hold each image with a finding at the threshold (fixable only, or all); images scanned at once; whether the send waits for a person; the runner tag. See [docs/scanning.md](docs/scanning.md) |
 | Pipeline | `MIRROR_RESCAN`, `GRYPE_DB_UPDATE_URL`, `GRYPE_DB_CA_CERT`, `GRYPE_DB_MAX_ALLOWED_BUILT_AGE` | `false`, `grype.anchore.io`, system roots, `120h` | Scan every image again and sync nothing, for a nightly schedule. Where Grype gets its database (Anchore, a GitHub release mirror or a copy in a closed network), the CA it trusts there, and how old the database may be. Set per project, group or instance. See [docs/scanning.md](docs/scanning.md#grypes-vulnerability-database) |
-| Pipeline | `DTRACK_URL`, `DTRACK_API_KEY` | unset | With `MIRROR_SCAN`, `sync` also sends each synced image's SBOM to Dependency-Track. See [docs/scanning.md](docs/scanning.md) |
+| Pipeline | `DTRACK_URL`, `DTRACK_API_KEY` | unset | When the scan runs, `report` also sends each scanned image's SBOM to Dependency-Track. See [docs/scanning.md](docs/scanning.md) |
 | Pipeline | `MIRROR_RENOVATE_PROJECT`, `MIRROR_RENOVATE_REF` | none, `main` | The Renovate runner project the `pin` job starts for a line without a digest. See [docs/renovate-pinning.md](docs/renovate-pinning.md) |
 
 ## Preconditions
@@ -133,7 +133,7 @@ A flag wins over its variable.
 - Each `MIRROR_REGISTRY` holds the repositories, or the push account may create them.
 - The low NiFi's PlanRegistryTransfer lists every `images.txt` target path in Allowed Repositories.
 - A registry outside `MIRROR_REGISTRY` and `MIRROR_SOURCE_REGISTRY` that `export` reads needs your own `skopeo login`.
-- In the pipeline: a protected default branch, **Pipelines must succeed**, a nightly schedule. `MIRROR_SCAN=true` needs `grype.anchore.io` through the proxy, a GitHub release mirror or a copy at `GRYPE_DB_UPDATE_URL`, and `podman` on a shell runner.
+- In the pipeline: a protected default branch, **Pipelines must succeed**, a nightly schedule. A scan needs `grype.anchore.io` through the proxy, a GitHub release mirror or a copy at `GRYPE_DB_UPDATE_URL`, and `podman` on a shell runner.
 
 ## Behaviour
 

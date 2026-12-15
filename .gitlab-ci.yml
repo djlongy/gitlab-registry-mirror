@@ -7,8 +7,9 @@ workflow:
     - if: '$CI_COMMIT_BRANCH'
 
 # verify checks the catalog. mirror copies it into MIRROR_REGISTRY, so every image is downloaded from
-# upstream once. scan reads the copies from there, and report prints what passed. send asks the low NiFi
-# to carry what passed, after a person approves it with MIRROR_SEND_APPROVAL=true.
+# upstream once. scan reads the copies from there, and report prints its findings. send asks the low NiFi
+# to carry every synced image without waiting for scan; with MIRROR_VULN_GATE=true, send-gated waits for
+# report and holds each image scan blocked or could not read. MIRROR_SEND_APPROVAL=true makes either manual.
 stages: [verify, mirror, scan, send]
 variables:
   PYTHON_IMAGE: 'docker.io/python@sha256:cd7c412d000912f29075a1b8803e43cb2f38bb67f104019df526df5ceaf30569'
@@ -19,10 +20,16 @@ variables:
   SYFT_IMAGE: 'registry.example.com/mirror/anchore--syft:v1.56.0-debug@sha256:9bea1a6186677711a05ab708cf90269d05fddd5c4dd7f176c6db29043093a1af'
   GRYPE_IMAGE: 'registry.example.com/mirror/anchore--grype:v0.121.1-debug@sha256:f04c46a2e7d4d68c5a0a54f40ac727bd8a885600b4275116558d5f5518531285'
   GRYPE_FAIL_ON: 'critical'
-  # true scans each synced image (Syft SBOM, Grype) before send; an image it blocks is held, the rest go.
-  # Grype needs its database: grype.anchore.io through the proxy, or a copy you host (GRYPE_DB_UPDATE_URL).
-  # See docs/scanning.md.
+  # true scans each synced image (Syft SBOM, Grype) and reports it, beside send: a finding or a scan
+  # that fails never stops an image. Grype needs its database: grype.anchore.io through the proxy, or a
+  # copy you host (GRYPE_DB_UPDATE_URL). See docs/scanning.md.
   MIRROR_SCAN: 'false'
+  # true turns the scan into a gate, and scans even with MIRROR_SCAN=false: send waits for report and holds
+  # each image with a finding at GRYPE_FAIL_ON or worse, or one scan could not read. The rest go.
+  MIRROR_VULN_GATE: 'false'
+  # true counts only findings with a fix (Grype --only-fixed). false: an unfixable critical counts too;
+  # accept one in .grype.yaml.
+  GRYPE_ONLY_FIXED: 'false'
   # true: send waits for a person to press play, after reading the report job's summary. false: it sends
   # as soon as the scan allows. A schedule with true waits too.
   MIRROR_SEND_APPROVAL: 'false'
@@ -115,24 +122,33 @@ verify:
       if [ -n "$MIRROR_STAGING_DIR" ]; then
         export TMPDIR="$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"; mkdir -p "$TMPDIR"
       fi
-      # MIRROR_SCAN_JOBS images at once (default 4). Each one logs to a file of its own, printed whole when
-      # its batch ends, so lines from different images never mix.
-      # ponytail: batches wait for their slowest image; a sliding window if one slow image stalls many.
+      # MIRROR_SCAN_JOBS images at once (default 4): a new one starts as soon as any finishes. Each one logs
+      # to a file of its own, printed whole once it ends, so lines from different images never mix.
       case "${MIRROR_SCAN_JOBS:-4}" in
         *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
       esac
+      case "${GRYPE_FAIL_ON:-critical}" in
+        negligible | low | medium | high | critical) ;;
+        *) echo "GRYPE_FAIL_ON must be negligible, low, medium, high or critical, not '$GRYPE_FAIL_ON'"; exit 1 ;;
+      esac
       mkdir -p .scan-logs; started=0
+      # A file ending .log is an image still running; it becomes .done when it ends. jobs -p cannot count
+      # them: it keeps finished jobs until the shell reports them, and busybox sh has no wait -n.
+      printed() { for log in .scan-logs/*.done; do [ -e "$log" ] || continue; cat "$log"; rm -f "$log"; done; }
       start() {
-        "$@" > ".scan-logs/$(printf %05d "$started").log" 2>&1 < /dev/null &
+        while [ "$(ls .scan-logs 2> /dev/null | grep -c '\.log$')" -ge "${MIRROR_SCAN_JOBS:-4}" ]; do sleep 1; printed; done
+        log=".scan-logs/$(printf %05d "$started")"
+        : > "$log.log"
+        # The job shell runs with set -e: without the ||, a failed image would never become .done and stall.
+        { "$@" >> "$log.log" 2>&1 < /dev/null || echo "exit $?: $*" >> "$log.log"; mv "$log.log" "$log.done"; } &
         started=$((started + 1))
-        [ $((started % ${MIRROR_SCAN_JOBS:-4})) -ne 0 ] || finish
       }
-      finish() { wait; cat .scan-logs/*.log 2> /dev/null || true; rm -f .scan-logs/*.log; }
+      finish() { wait; printed; }
   after_script:
     - rm -rf .grype-db .scan-logs ${MIRROR_STAGING_DIR:+"$MIRROR_STAGING_DIR/scan-$CI_JOB_ID"}
   rules:
     - !reference [.deployment, rules]
-    - if: '$MIRROR_SCAN == "true" || $MIRROR_RESCAN == "true"'
+    - if: '$MIRROR_SCAN == "true" || $MIRROR_VULN_GATE == "true" || $MIRROR_RESCAN == "true"'
 
 # One CycloneDX SBOM per image in scan.txt, read from MIRROR_REGISTRY, unless sync brought the one kept
 # for that digest. A Helm chart holds no packages. An image Syft cannot read goes in sbom/missing.txt:
@@ -186,8 +202,9 @@ sbom:
     paths: [scan.txt, sbom/]
     expire_in: 1 week
 
-# Exit 3, a warning: some images were blocked or not scanned; they are listed, and send holds only those.
-# Any other failure (no vulnerability database) stops the pipeline, and nothing is sent.
+# Exit 3, a warning: some images were blocked or not scanned; they are listed, and send-gated holds only
+# those. Any other failure (no vulnerability database) fails the job: with MIRROR_VULN_GATE=true nothing is
+# sent; without it send has already gone, and the failed job says the scan did not happen.
 scan:
   <<: *gate
   allow_failure:
@@ -210,9 +227,10 @@ scan:
       export GRYPE_DB_AUTO_UPDATE=false
     - |
       : > sbom/blocked.txt
+      only_fixed=; if [ "$GRYPE_ONLY_FIXED" = true ]; then only_fixed=--only-fixed; fi
       grype_one() {  # file digest
         echo "grype: $(grep -F "@$2" scan.txt | head -n 1) ($1)"
-        run_image "$GRYPE_IMAGE" /grype "sbom:$1" --only-fixed --fail-on "$GRYPE_FAIL_ON" -o table \
+        run_image "$GRYPE_IMAGE" /grype "sbom:$1" $only_fixed --fail-on "$GRYPE_FAIL_ON" -o table \
           -o "json=${1%.cdx.json}.grype.json" && return
         # send holds by digest, so a blocked SBOM with no scan.txt line must stop everything.
         grep -F "@$2" scan.txt >> sbom/blocked.txt || { echo "no scan.txt line for $1"; echo "$1" >> .scan-logs/unmapped; }
@@ -273,7 +291,7 @@ report:
     expire_in: 1 week
   rules:
     - !reference [.deployment, rules]
-    - if: '$MIRROR_SCAN == "true" || $MIRROR_RESCAN == "true"'
+    - if: '$MIRROR_SCAN == "true" || $MIRROR_VULN_GATE == "true" || $MIRROR_RESCAN == "true"'
 
 # A runner with python3, skopeo and curl. sync copies the catalog into MIRROR_REGISTRY: each image comes
 # from upstream once, and send and NiFi read it from there. It sends nothing itself. With MIRROR_SCAN it
@@ -299,7 +317,7 @@ sync:
     - |
       status=0
       if [ "$MIRROR_RESCAN" != true ]; then MIRROR_REQUEST_URL='' python3 mirror.py sync || status=$?; fi
-      if [ "$MIRROR_SCAN" = true ] || [ "$MIRROR_RESCAN" = true ]; then
+      if [ "$MIRROR_SCAN" = true ] || [ "$MIRROR_VULN_GATE" = true ] || [ "$MIRROR_RESCAN" = true ]; then
         set -- ; if [ "$MIRROR_RESCAN" = true ]; then set -- --all; fi
         python3 mirror.py pending --synced "$@" --sbom-dir sbom > scan.txt
         echo "to scan:"; cat scan.txt
@@ -318,22 +336,18 @@ sync:
     # A changes rule cannot work here: compare_to the default branch compares it with itself.
     - if: '$CI_PIPELINE_SOURCE =~ /^(schedule|web|api|push)$/'
 
-# Asks the low NiFi to carry every synced image not yet sent, except what scan held, then any images
-# named in MIRROR_RESEND_IMAGES. Held images stay unsent, so the next pipeline scans them again. With
-# MIRROR_SEND_APPROVAL=true it waits for a person to press play after reading the report job's log.
-send:
+# Asks the low NiFi to carry every synced image not yet sent, then any images named in
+# MIRROR_RESEND_IMAGES. send needs only sync, so it never waits for a scan, and a finding or a failed scan
+# never stops it. With MIRROR_VULN_GATE=true, send-gated runs instead: it waits for report and holds what
+# scan blocked or could not read. Held images stay unsent, so the next pipeline scans them again. With
+# MIRROR_SEND_APPROVAL=true either waits for a person to press play.
+.send:
   stage: send
   environment:
     name: mirror-low
     action: prepare
   tags: [$MIRROR_JOB_TAG]
   resource_group: registry-mirror
-  needs:
-    - job: sync
-      artifacts: false
-    - job: report
-      artifacts: true  # sbom/blocked.txt and sbom/missing.txt
-      optional: true  # absent unless MIRROR_SCAN=true
   variables:
     REGISTRY_AUTH_FILE: '$CI_PROJECT_DIR/.registry-auth.json'
   script:
@@ -341,7 +355,13 @@ send:
       if [ -z "$MIRROR_REQUEST_URL" ]; then echo "MIRROR_REQUEST_URL is not set: nothing to send"; exit 0; fi
     - python3 mirror.py login
     - |
-      cat sbom/blocked.txt sbom/missing.txt > held.txt 2> /dev/null || true
+      # Only the gate holds anything. send has no scan artifacts, and must not read a leftover file either.
+      : > held.txt
+      if [ "$MIRROR_VULN_GATE" = true ]; then
+        # scan always writes blocked.txt (missing.txt only when an SBOM failed): without it, send nothing.
+        if [ ! -e sbom/blocked.txt ]; then echo "no sbom/blocked.txt from scan: nothing sent"; exit 1; fi
+        cat sbom/blocked.txt sbom/missing.txt > held.txt 2> /dev/null || true
+      fi
       status=0
       python3 mirror.py request --hold held.txt || status=$?
       if [ -n "$MIRROR_RESEND_IMAGES" ]; then
@@ -358,6 +378,31 @@ send:
     - if: '$MIRROR_RESCAN == "true"'  # a rescan reports only
       when: never
     - if: '$CI_PIPELINE_SOURCE !~ /^(schedule|web|api|push)$/'
+      when: never
+
+send:
+  extends: .send
+  needs:
+    - job: sync
+      artifacts: false
+  rules:
+    - !reference [.send, rules]
+    - if: '$MIRROR_VULN_GATE == "true"'
+      when: never
+    - if: '$MIRROR_SEND_APPROVAL == "true"'
+      when: manual
+    - when: on_success
+
+send-gated:
+  extends: .send
+  needs:
+    - job: sync
+      artifacts: false
+    - job: report
+      artifacts: true  # sbom/blocked.txt and sbom/missing.txt
+  rules:
+    - !reference [.send, rules]
+    - if: '$MIRROR_VULN_GATE != "true"'
       when: never
     - if: '$MIRROR_SEND_APPROVAL == "true"'
       when: manual
