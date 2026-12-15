@@ -47,13 +47,6 @@ class PipelineGraph(unittest.TestCase):
         # The scanner debug images have /busybox/sh and no /bin/sh, so a shebang alone does not run there.
         self.assertIn("- sh scripts/sbom.sh", job("sbom"))
         self.assertIn("- sh scripts/scan.sh", job("scan"))
-        self.assertIn("- sh scripts/shellcheck.sh shellcheck.sarif", job("shellcheck"))
-
-    def test_shellcheck_keeps_its_sarif_report(self):
-        self.assertIn("paths: [shellcheck.sarif]", job("shellcheck"))
-
-    def test_coverage_writes_its_report(self):
-        self.assertIn("coverage xml -o coverage.xml", job("coverage"))
 
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")

@@ -251,9 +251,8 @@ python3 mirror.py report scan.txt --sbom-dir sbom    # the table the report job 
 ```
 
 The scripts are POSIX `sh`, because the scanner images carry only busybox. CI calls them as
-`sh scripts/...` since those images have no `/bin/sh`. `scripts/shellcheck.sh` checks them and writes
-`shellcheck.sarif`, which a SonarQube analysis imports as an external SARIF report: SonarQube has no
-shell analyser of its own. `tests/test_scripts.py` runs both scripts with stand-in Syft and Grype binaries.
+`sh scripts/...` since those images have no `/bin/sh`. `tests/test_scripts.py` runs both scripts with
+stand-in Syft and Grype binaries.
 
 ## Closed networks: update checks
 
