@@ -26,6 +26,7 @@ options() {  # "$@" of the script; sets DRY_RUN and LIST
 check_settings() {
   case "${MIRROR_SCAN_JOBS:-4}" in
     '' | *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
+    *) ;;
   esac
   case "${GRYPE_FAIL_ON:-critical}" in
     negligible | low | medium | high | critical) ;;
@@ -80,7 +81,7 @@ run_tool() {
   fi
   # Rootless podman maps uid 0 to the caller; docker would write the files as root, so it runs as the caller.
   user=0
-  case $engine in *docker) user="$(id -u):$(id -g)" ;; esac
+  case $engine in *docker) user="$(id -u):$(id -g)" ;; *) ;; esac
   # shellcheck disable=SC2046,SC2086  # one -e NAME per variable, and the staging mount or nothing
   "$engine" run --rm --user "$user" -v "$PWD:$PWD:z" ${MIRROR_STAGING_DIR:+-v "$TMPDIR:$TMPDIR:z" -e TMPDIR} \
     -w "$PWD" $(env | sed -n -e 's/^\(GRYPE_[A-Z0-9_]*\)=.*/-e \1/p' -e 's/^\(SYFT_[A-Z0-9_]*\)=.*/-e \1/p') "$@"
