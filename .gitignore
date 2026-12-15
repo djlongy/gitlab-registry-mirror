@@ -15,3 +15,5 @@ export/
 shellcheck.sarif
 .scan-logs/
 .grype-db/
+coverage.xml
+.coverage

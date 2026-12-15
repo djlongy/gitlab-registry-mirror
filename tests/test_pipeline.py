@@ -52,6 +52,9 @@ class PipelineGraph(unittest.TestCase):
     def test_shellcheck_keeps_its_sarif_report(self):
         self.assertIn("paths: [shellcheck.sarif]", job("shellcheck"))
 
+    def test_coverage_writes_its_report(self):
+        self.assertIn("coverage xml -o coverage.xml", job("coverage"))
+
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")
         self.assertIn(': > held.txt\n      if [ "$MIRROR_VULN_GATE" = true ]; then', script)

@@ -80,6 +80,30 @@ verify:
     # What sync copies next (the job token reads the ledger). Each Helm chart in it is downloaded and checked.
     - python3 mirror.py pending
 
+# The unit tests again, under coverage, for a SonarQube analysis to read (coverage.xml). verify runs them
+# on the project's own runner without installing anything; this job needs a package index for coverage:
+# set PIP_INDEX_URL to your mirror where PyPI is not reachable.
+coverage:
+  stage: verify
+  image: $PYTHON_IMAGE
+  dependencies: []
+  variables:
+    PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    PIP_ROOT_USER_ACTION: ignore
+  script:
+    - python3 -m pip install --quiet coverage==7.18.0
+    - python3 -m coverage run --source=. --omit='tests/*' -m unittest discover -s tests
+    - python3 -m coverage report
+    - python3 -m coverage xml -o coverage.xml
+  coverage: '/^TOTAL.*\s(\d+(?:\.\d+)?)%$/'
+  artifacts:
+    paths: [coverage.xml]
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 1 week
+
 # Every script in scripts/, as SARIF a SonarQube analysis can import. The scripts run in busybox sh:
 # POSIX only. This job runs in its image, so it takes the default (docker) runners, not MIRROR_JOB_TAG,
 # which may name a shell runner.
