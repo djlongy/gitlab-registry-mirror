@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+from xml.etree import ElementTree
 import os
 import shutil
 import sys
@@ -916,6 +917,31 @@ class MirrorTest(MirrorCase):
         self.assertIn(f'- `{held}`: CVE-Critical-fixed in zlib 1.3, fixed in 1.4', text)
         self.assertNotIn('CVE-High-fixed in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
         self.assertIn(f'- `{held}`: CVE-Critical-not-fixed in zlib 1.3, no fix', text, 'a finding with no fix holds too')
+
+    def test_report_writes_a_junit_test_per_image_failed_when_held(self):
+        listing, sbom, held, passed, chart, unread = self.report_fixture()
+        junit = self.root / 'scan-junit.xml'
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true'}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom, '--junit', junit), 0)
+        suite = ElementTree.parse(junit).getroot().find('testsuite')
+        self.assertEqual((suite.get('name'), suite.get('tests'), suite.get('failures')), ('image scan (gate at Critical)', '4', '2'))
+        cases = {case.get('classname'): case for case in suite.iter('testcase')}
+        self.assertEqual(cases['team/app'].get('name'), '1: 2 critical, 1 high, 0 medium, 0 low')
+        failure = cases['team/app'].find('failure')
+        self.assertEqual(failure.get('message'), 'held: CVE-Critical-fixed in zlib 1.3, fixed in 1.4')
+        self.assertIn('CVE-Critical-not-fixed in zlib 1.3, no fix', failure.text)
+        self.assertNotIn('CVE-High', failure.text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
+        self.assertEqual(cases['team/broken'].find('failure').get('message'), 'held: no SBOM: Syft could not read the image')
+        for name in ('team/db', 'team/chart'):
+            self.assertIsNone(cases[name].find('failure'), name)
+        bad = {'vulnerability': {'id': 'CVE-\x1b', 'severity': 'Critical'}, 'artifact': {'name': 'z\x01', 'version': '1'}}
+        (sbom / f'sha256-{"a" * 64}.grype.json').write_text(json.dumps({'matches': [bad]}))
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': ''}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom, '--junit', junit), 0)
+        failure = ElementTree.parse(junit).getroot().find('testsuite/testcase/failure')
+        self.assertEqual(failure.get('message'), 'sent, the gate would hold it: CVE-? in z? 1, no fix',
+                         'a control character from a package name would make the file unreadable')
+        self.assertIn('(MIRROR_VULN_GATE is off: sent)', failure.text, 'a flagged image fails too, so it never looks clean')
 
     def test_report_ranks_the_highest_risk_findings_known_exploited_first(self):
         listing, sbom, held, passed, *_ = self.report_fixture()

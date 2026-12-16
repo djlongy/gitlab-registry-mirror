@@ -560,6 +560,7 @@ COVERAGE = {
     'report': 'test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held',
     'report listing': 'test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held',
     'report --sbom-dir': 'test_report_tables_each_scanned_image_and_says_why_a_held_one_is_held',
+    'report --junit': 'test_report_writes_a_junit_test_per_image_failed_when_held',
     'export': 'test_export_takes_named_images_or_every_synced_one_with_all',
     'verify-provenance': 'test_sync_with_a_platform_pushes_provenance_that_request_export_import_and_verify_provenance_carry',
     'verify-provenance images': 'test_sync_with_a_platform_pushes_provenance_that_request_export_import_and_verify_provenance_carry',

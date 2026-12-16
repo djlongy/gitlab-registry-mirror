@@ -71,6 +71,21 @@ class PipelineGraph(unittest.TestCase):
         # mirror.py keeps a branch other than the default one off main's ledger and NiFi.
         self.assertIn("""- if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'""", job(".deployment"))
 
+    def test_only_send_records_a_deployment_and_a_test_branch_has_its_own_environment(self):
+        self.assertIn("variables:\n        MIRROR_ENVIRONMENT: 'mirror-low/$CI_COMMIT_REF_SLUG'", PIPELINE)
+        self.assertIn("  MIRROR_ENVIRONMENT: 'mirror-low'\n", PIPELINE)
+        self.assertEqual(PIPELINE.count("name: $MIRROR_ENVIRONMENT"), 4)
+        self.assertNotIn("action:", job(".send"))
+        for name in (".gate", "report", "sync"):
+            self.assertIn("action: prepare", job(name), name)
+
+    def test_the_junit_report_is_opt_in(self):
+        self.assertIn("  MIRROR_JUNIT:\n    value: 'false'", PIPELINE)
+        script = job("report")
+        self.assertIn('if [ "$MIRROR_JUNIT" = true ]; then junit="--junit scan-junit.xml"; fi', script)
+        self.assertIn("python3 mirror.py report scan.txt --sbom-dir sbom $junit | tee scan-summary.md", script)
+        self.assertIn("junit: scan-junit.xml", script)
+
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")
         self.assertIn(': > held.txt\n      if [ "$MIRROR_VULN_GATE" = true ]; then', script)
