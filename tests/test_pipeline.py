@@ -1,6 +1,8 @@
 """The pipeline's job graph, read from .gitlab-ci.yml as text (no YAML library in the CI image): send never
 waits for a scan, send-gated waits for report, exactly one of them runs, and the gate always scans."""
+import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -27,6 +29,16 @@ class PipelineGraph(unittest.TestCase):
     def test_send_gated_waits_for_the_report_and_its_hold_lists(self):
         self.assertEqual(needs("send-gated"), ["sync", "report"])
         self.assertNotIn("optional", job("send-gated"), "the gate must not run without the scan it reads")
+
+    def test_a_person_pressing_play_can_hold_more_with_or_without_the_gate(self):
+        script = job(".send")
+        self.assertLess(script.index("fi\n      # A person pressing play"), script.index("MIRROR_HOLD_IMAGES"),
+                        "outside the MIRROR_VULN_GATE branch")
+        line = next(l for l in script.splitlines() if "MIRROR_HOLD_IMAGES\" |" in l)
+        command = line.strip().split("then ", 1)[1].removesuffix("; fi").replace(">> held.txt", "")
+        out = subprocess.run(["sh", "-c", command], env={"MIRROR_HOLD_IMAGES": "a:1 b:2,c:3\nd:4", "PATH": os.environ["PATH"]},
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual([l for l in out.splitlines() if l], ["a:1", "b:2", "c:3", "d:4"])
 
     def test_exactly_one_send_job_runs_for_either_gate_setting(self):
         self.assertIn("if: '$MIRROR_VULN_GATE == \"true\"'\n      when: never", job("send"))
