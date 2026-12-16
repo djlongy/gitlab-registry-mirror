@@ -268,6 +268,10 @@ GRYPE_BIN=grype sh scripts/scan.sh scan.txt
 ./mirror.py report scan.txt --sbom-dir sbom
 ```
 
+Each image's lines print when it ends; while the scripts wait, they print `still running: <image> (N min)`
+every minute (`MIRROR_PROGRESS_EVERY` seconds). They unpack `MIRROR_SCAN_JOBS` images at once (default 4): on
+a laptop, 1 or 2 is gentler on disk and memory. A stopped run leaves no SBOM, so the next run makes it again.
+
 The scripts are POSIX `sh`, because the scanner images carry only busybox. CI calls them as
 `sh scripts/...` since those images have no `/bin/sh`. `tests/test_scripts.py` runs both scripts with
 stand-in Syft and Grype binaries.

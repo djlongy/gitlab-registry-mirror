@@ -903,6 +903,12 @@ class MirrorTest(MirrorCase):
         self.assertIn(f'| 56 |  | `{held.rpartition("@")[0]}` | CVE-1 | High | libcrypto3 3.0, libssl3 3.0 | 3.1 |',
                       self.out.getvalue(), 'one row per image and vulnerability')
 
+    def test_report_names_a_scan_report_a_stopped_scan_left_empty(self):
+        listing, sbom, *_ = self.report_fixture()
+        (sbom / f'sha256-{"b" * 64}.grype.json').write_text('')
+        self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 1)
+        self.assertIn(f'sha256-{"b" * 64}.grype.json is empty or broken', self.err.getvalue())
+
     def test_report_holds_nothing_with_the_gate_off(self):
         listing, sbom, held, passed, _, unread = self.report_fixture()
         with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': ''}):

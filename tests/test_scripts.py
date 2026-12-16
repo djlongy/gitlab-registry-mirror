@@ -60,6 +60,26 @@ class ScanScripts(unittest.TestCase):
         self.assertIn("shares its digest, one SBOM", result.stdout)
         self.assertIn("chart, no packages to list", result.stdout)
 
+    def test_sbom_remakes_an_empty_sbom_and_a_failed_syft_leaves_none(self):
+        (self.dir / "sbom").mkdir()
+        empty = self.dir / "sbom" / f"sha256-{'a' * 64}.cdx.json"
+        empty.write_text("")  # what a stopped Syft leaves
+        self.write_list(GOOD, GONE)
+        self.assertEqual(self.run_script("sbom.sh").returncode, 0)
+        self.assertEqual(empty.read_text(), '{"bomFormat":"CycloneDX"}\n')
+        self.assertEqual(sorted(p.name for p in (self.dir / "sbom").iterdir()),
+                         ["missing.txt", f"sha256-{'a' * 64}.cdx.json"], "no .partial left behind")
+
+    def test_a_slow_image_is_named_while_the_run_waits_for_it(self):
+        slow = self.dir / "syft-slow"
+        slow.write_text(f"#!/bin/sh\nsleep 3\nexec {self.dir / 'syft'} \"$@\"\n")
+        slow.chmod(0o755)
+        self.write_list(GOOD)
+        result = self.run_script("sbom.sh", SYFT_BIN=str(slow), MIRROR_PROGRESS_EVERY="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"still running: {GOOD} (0 min)", result.stdout)
+        self.assertLess(result.stdout.index("still running"), result.stdout.index(f"sbom: {GOOD}"))
+
     def test_sbom_dry_run_scans_nothing(self):
         self.write_list(GOOD)
         result = self.run_script("sbom.sh", "-n")
@@ -99,7 +119,7 @@ class ScanScripts(unittest.TestCase):
         tools = self.dir / "tools"
         tools.mkdir()
         for name in ("sh", "cat", "grep", "sed", "tr", "find", "wc", "mkdir", "rm", "mv", "sleep", "basename",
-                     "head", "env", "dirname", "id"):
+                     "head", "env", "dirname", "id", "date"):
             (tools / name).symlink_to(shutil.which(name))
         for name in ("syft", "grype"):
             (tools / name).symlink_to(self.dir / name)
