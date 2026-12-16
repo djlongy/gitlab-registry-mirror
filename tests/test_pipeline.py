@@ -71,9 +71,9 @@ class PipelineGraph(unittest.TestCase):
         # mirror.py keeps a branch other than the default one off main's ledger and NiFi.
         self.assertIn("""- if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'""", job(".deployment"))
 
-    def test_only_send_records_a_deployment_and_a_test_branch_has_its_own_environment(self):
-        self.assertIn("variables:\n        MIRROR_ENVIRONMENT: 'mirror-low/$CI_COMMIT_REF_SLUG'", PIPELINE)
-        self.assertIn("  MIRROR_ENVIRONMENT: 'mirror-low'\n", PIPELINE)
+    def test_only_send_records_a_deployment_and_a_test_branch_deploys_to_dev(self):
+        self.assertIn("variables:\n        MIRROR_ENVIRONMENT: 'mirror-low/dev'", PIPELINE)
+        self.assertIn("  MIRROR_ENVIRONMENT: 'mirror-low/prod'\n", PIPELINE)
         self.assertEqual(PIPELINE.count("name: $MIRROR_ENVIRONMENT"), 4)
         self.assertNotIn("action:", job(".send"))
         for name in (".gate", "report", "sync"):
