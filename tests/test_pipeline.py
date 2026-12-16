@@ -61,6 +61,12 @@ class PipelineGraph(unittest.TestCase):
         self.assertIn("- sh scripts/scan.sh", job("scan"))
         self.assertIn("- sh scripts/dtrack.sh", job("report"))
 
+    def test_no_one_line_script_is_read_as_a_mapping(self):
+        # In YAML "- cmd: text" is a mapping, and GitLab refuses the whole pipeline before any job runs.
+        bad = [line for line in PIPELINE.splitlines()
+               if re.match(r"\s+- (sh|python3|echo|curl|printf|cat|rm) ", line) and ": " in line]
+        self.assertEqual(bad, [])
+
     def test_any_protected_branch_deploys_and_a_merge_request_pipeline_never_does(self):
         # mirror.py keeps a branch other than the default one off main's ledger and NiFi.
         self.assertIn("""- if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'""", job(".deployment"))

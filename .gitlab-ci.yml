@@ -167,7 +167,7 @@ report:
     # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD, PROJECT_CREATION_UPLOAD and
     # PORTFOLIO_MANAGEMENT), each image's SBOM also goes to Dependency-Track as project <repository>, version
     # <tag>@<digest>, under a parent project named for the registry organization. A failure only warns.
-    - sh scripts/dtrack.sh || echo "Dependency-Track: exit $?, see above; the report and send go on"
+    - sh scripts/dtrack.sh || echo "Dependency-Track upload ended with exit $?, see above; the report and send go on"
   artifacts:
     paths: [scan.txt, scan-summary.md, sbom/]
     expire_in: 1 week
