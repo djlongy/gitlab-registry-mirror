@@ -89,7 +89,13 @@ again: `scan.txt` lists only images not yet sent.
 
 Set `MIRROR_SEND_APPROVAL=true` (a CI/CD variable, or when running the pipeline) and the send job becomes
 a manual job. Open the `report` job's log: it lists each image with its findings by severity, `passed` or
-`held`, and the CVEs behind each hold. Then press play. The same summary is the job artifact
+`held`, and the CVEs behind each hold. Under it, **Highest risk** ranks every finding with a Grype risk
+of 10 or more, or a known exploit (on CISA's list), one row per image and vulnerability, at most 30 rows. Risk weighs
+severity by the chance of an exploit, so it is the order to read in; the gate still uses severity, which
+gives the same answer tomorrow. To stop an image the gate let through, press play with the variable
+`MIRROR_HOLD_IMAGES` set to its Image from that table (several separated by spaces, commas or lines): send leaves it (and its other tags at
+that digest) out and ends with a warning. A name not in this send stops the job before anything is sent,
+so a typo never lets an image through. Otherwise just press play. The same summary is the job artifact
 `scan-summary.md`. With the gate off, `report` may still be running when send is ready: wait for it if
 you want to read it first. A scheduled pipeline waits for the click too, so leave it `false` where nobody
 watches.
@@ -335,9 +341,12 @@ affected.
 ## Dependency-Track
 
 Set the project CI variables `DTRACK_URL` (the API base, for example `https://dtrack-api.example.com`) and
-`DTRACK_API_KEY` (masked, a key with `BOM_UPLOAD` and `PROJECT_CREATION_UPLOAD`). Whenever the scan runs,
+`DTRACK_API_KEY` (masked, a key with `BOM_UPLOAD`, `PROJECT_CREATION_UPLOAD` and `PORTFOLIO_MANAGEMENT`). Whenever the scan runs,
 `report` then also sends each scanned image's SBOM to Dependency-Track as project `<repository>` (the
-`MIRROR_REGISTRY` path without its host), version `<tag>@<digest>`. Dependency-Track keeps checking them
+`MIRROR_REGISTRY` path without its host), version `<tag>@<digest>`, under a parent project named for the
+registry organization (the path's first part), which `report` creates when missing. That needs
+`PORTFOLIO_MANAGEMENT` on the key as well; without it the uploads still go, unnested. A project uploaded
+before the parent existed stays where it is. Dependency-Track keeps checking them
 against new advisories. A failed upload only warns: the SBOM is still in the package registry, and nothing is held for it.
 
 No Dependency-Track yet: [dependency-track-deploy](https://github.com/djlongy/dependency-track-deploy) runs one on

@@ -818,7 +818,7 @@ class MirrorTest(MirrorCase):
             with mock.patch.object(mirror, 'notify') as post:
                 self.assertEqual(self.cli('request', '--hold', hold), 3)
             self.assertEqual([i['repository'] for i in post.call_args[0][1]], ['team/db', 'team/db'])
-            self.assertIn('2 image tag(s) held by the scan, not sent:\n  team/app:1.0\n  team/app:1.0-', self.err.getvalue())
+            self.assertIn('2 image tag(s) held, not sent:\n  team/app:1.0\n  team/app:1.0-', self.err.getvalue())
             self.out.truncate(0)
             self.out.seek(0)
             self.assertEqual(self.cli('pending', '--synced'), 0)  # held, so the next pipeline scans it again
@@ -827,6 +827,23 @@ class MirrorTest(MirrorCase):
             self.out.seek(0)
             self.assertEqual(self.cli('pending', '--synced', '--all'), 0)
             self.assertEqual(len(self.out.getvalue().splitlines()), 2)
+
+    def test_a_person_holds_an_image_by_name_and_a_mistyped_name_sends_nothing(self):
+        with Registry(self) as registry:
+            self.two_images(registry)
+            self.assertEqual(self.cli('sync'), 0)
+            hold = self.root / 'held.txt'
+            os.environ['MIRROR_REQUEST_URL'] = 'https://nifi.example.internal:9099/contentListener'
+            hold.write_text(f'{LOW}/team/app:1.0\n')
+            with mock.patch.object(mirror, 'notify') as post:
+                self.assertEqual(self.cli('request', '--hold', hold), 3)
+            self.assertEqual([i['repository'] for i in post.call_args[0][1]], ['team/db', 'team/db'],
+                             'the digest tag of a held image is held with it')
+            hold.write_text(f'{LOW}/team/db:9\n')
+            with mock.patch.object(mirror, 'notify') as post:
+                self.assertEqual(self.cli('request', '--hold', hold), 1)
+            post.assert_not_called()
+            self.assertIn(f'{LOW}/team/db:9 is held, but is not in this send', self.err.getvalue())
 
     def report_fixture(self):
         sbom = self.root / 'sbom'
@@ -859,6 +876,32 @@ class MirrorTest(MirrorCase):
         self.assertIn(f'- `{held}`: CVE-Critical-fixed in zlib 1.3, fixed in 1.4', text)
         self.assertNotIn('CVE-High-fixed in', text, 'only findings at GRYPE_FAIL_ON or worse explain a hold')
         self.assertIn(f'- `{held}`: CVE-Critical-not-fixed in zlib 1.3, no fix', text, 'a finding with no fix holds too')
+
+    def test_report_ranks_the_highest_risk_findings_known_exploited_first(self):
+        listing, sbom, held, passed, *_ = self.report_fixture()
+
+        def match(cve, risk, package, exploited=None):
+            return {'vulnerability': {'id': cve, 'severity': 'High', 'risk': risk, 'knownExploited': exploited,
+                                      'fix': {'state': 'fixed', 'versions': ['3.1']}},
+                    'artifact': {'name': package, 'version': '3.0'}}
+        (sbom / f'sha256-{"a" * 64}.grype.json').write_text(json.dumps({'matches': [
+            match('CVE-1', 55.9, 'libssl3'), match('CVE-1', 55.9, 'libcrypto3'), match('CVE-2', 9.9, 'zlib')]}))
+        (sbom / f'sha256-{"b" * 64}.grype.json').write_text(json.dumps({'matches': [
+            match('CVE-3', 2, 'curl', exploited=[{'cve': 'CVE-3'}])]}))
+        with mock.patch.object(mirror, 'RISK_ROWS', 1):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        text = self.out.getvalue()
+        self.assertIn('### Highest risk: 2 finding(s) at risk 10 or more, or known exploited', text)
+        self.assertIn(f'| 2 | yes | `{passed.rpartition("@")[0]}` | CVE-3 | High | curl 3.0 | 3.1 |', text,
+                      'a known exploit ranks first, whatever its risk')
+        self.assertNotIn('| CVE-1 |', text, 'only RISK_ROWS rows')
+        self.assertIn('1 more not shown', text)
+        self.assertNotIn('CVE-2 |', text, 'below RISK_SHOWN and not known exploited')
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom), 0)
+        self.assertIn(f'| 56 |  | `{held.rpartition("@")[0]}` | CVE-1 | High | libcrypto3 3.0, libssl3 3.0 | 3.1 |',
+                      self.out.getvalue(), 'one row per image and vulnerability')
 
     def test_report_holds_nothing_with_the_gate_off(self):
         listing, sbom, held, passed, _, unread = self.report_fixture()

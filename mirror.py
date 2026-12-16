@@ -1255,12 +1255,43 @@ def synced_images(path, ledger_file, everything=False, sbom_dir=None):
 
 
 SEVERITIES = ("Critical", "High", "Medium", "Low")
+RISK_SHOWN, RISK_ROWS = 10, 30  # report's highest-risk table: Grype risk from, and rows at most
+
+
+def add_risky(risky, image, found):
+    """Add image's findings at Grype risk RISK_SHOWN or more, or known exploited, to risky: one entry per
+    image and vulnerability, with each affected package."""
+    for m in found:
+        v = m["vulnerability"]
+        if (v.get("risk") or 0) >= RISK_SHOWN or v.get("knownExploited"):
+            row = risky.setdefault((image, v.get("id")), {"v": v, "packages": {}})
+            row["packages"][m.get("artifact", {}).get("name")] = m.get("artifact", {}).get("version")
+
+
+def print_risky(risky):
+    """report's Highest risk table: known exploits first, then by risk, RISK_ROWS rows at most."""
+    if not risky:
+        return
+    print(f"\n### Highest risk: {len(risky)} finding(s) at risk {RISK_SHOWN} or more, or known exploited\n\n"
+          "Risk (0 to 100) is Grype's: severity weighed by the chance of an exploit (EPSS) and whether one is known (CISA's list). "
+          "The gate uses severity; read these first. To hold an image anyway, press play on send with "
+          "MIRROR_HOLD_IMAGES set to its Image (several: spaces, commas or lines).\n")
+    print("| Risk | Exploited | Image | Vulnerability | Severity | Packages | Fix |\n|---|---|---|---|---|---|---|")
+    ranked = sorted(risky.items(), key=lambda kv: (not kv[1]["v"].get("knownExploited"), -(kv[1]["v"].get("risk") or 0)))
+    for (image, vid), row in ranked[:RISK_ROWS]:
+        v, fix = row["v"], row["v"].get("fix") or {}
+        print(f"| {v.get('risk') or 0:.0f} | {'yes' if v.get('knownExploited') else ''} | `{image}` | {vid} "
+              f"| {v.get('severity')} | {', '.join(f'{n} {ver}' for n, ver in sorted(row['packages'].items()))} "
+              f"| {', '.join(fix.get('versions') or []) if fix.get('state') == 'fixed' else 'none'} |")
+    if len(ranked) > RISK_ROWS:
+        print(f"\n{len(ranked) - RISK_ROWS} more not shown: each image's findings are in sbom/<digest>.grype.json.")
 
 
 def report(listing, directory):
     """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
     listing (what scan read) with its findings by severity and
-    whether it passed, then each held image's findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports,
+    whether it passed, then the findings at Grype risk RISK_SHOWN or more or known exploited, highest first, then
+    each held image's findings at GRYPE_FAIL_ON or worse. Reads DIR's Grype reports,
     blocked.txt and missing.txt. Without MIRROR_VULN_GATE nothing is held: it says what the gate would hold."""
     directory = Path(directory)
 
@@ -1271,11 +1302,12 @@ def report(listing, directory):
     gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES + ("Negligible", "Unknown")
     gated = env_flag("MIRROR_VULN_GATE")
     held_as = "held" if gated else "sent, the gate would hold it"
-    rows, details, vulnerable, unread = [], [], 0, 0
+    rows, details, vulnerable, unread, risky = [], [], 0, 0, {}
     for reference in lines(Path(listing)):
         file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
         found = (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
         counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
+        add_risky(risky, reference.rpartition("@")[0], found)
         if reference in missing:
             result, unread = f"{held_as}: no SBOM", unread + 1
         elif reference in blocked:
@@ -1301,6 +1333,7 @@ def report(listing, directory):
     print("| Image | " + " | ".join(SEVERITIES) + " | Result |")
     print("|---|" + "---|" * len(SEVERITIES) + "---|")
     print("\n".join(rows))
+    print_risky(risky)
     if details:
         print(f"\n### Why each {'held' if gated else 'flagged'} image is {'held' if gated else 'flagged'}\n\n"
               + "\n".join(details))
@@ -1701,8 +1734,9 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
     """Ask the low NiFi, through MIRROR_REQUEST_URL, to carry images in MIRROR_REGISTRY: the named ones,
     else every synced catalog image (everything), else those synced and not yet sent at that digest.
     Once the POST succeeds the ledger records each as sent: its digest, the time and, in CI, the pipeline.
-    hold is a file of references ending @digest (what the scan blocked): every tag at one of those digests, and
-    its provenance tag, is left out, and the run ends with exit 3 once the rest are sent."""
+    hold is a file of references ending @digest (what the scan blocked) or HOST/REPOSITORY:TAG (what a person
+    held): every tag at one of those digests, and its provenance tag, is left out, and the run ends with exit 3
+    once the rest are sent."""
     if not os.environ.get("MIRROR_REQUEST_URL", "").strip():
         raise MirrorError("request needs MIRROR_REQUEST_URL")
     low = registry("MIRROR_REGISTRY")
@@ -1715,13 +1749,12 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
         if not digest:  # every name is checked before the post, so a typo sends nothing
             raise MirrorError(f"{low}/{repository}:{tag} is not in MIRROR_REGISTRY; check the name, nothing was requested")
         images.append({"repository": repository, "tag": tag, "digest": digest})
-    lines = Path(hold).read_text().splitlines() if hold else []
-    held_digests = {line.split()[0].rpartition("@")[2] for line in lines if line.strip()}
+    held_digests = hold_digests(hold, images, low)
     held_tags = {provenance_tag(d) for d in held_digests}
     held = [i for i in images if i["digest"] in held_digests or i["tag"] in held_tags]
     images = [i for i in images if i not in held]
     for image in held:
-        warn(f"held, the scan blocked it: {low}/{image['repository']}:{image['tag']}@{image['digest']}")
+        warn(f"held: {low}/{image['repository']}:{image['tag']}@{image['digest']}")
     if not images and not dry_run:
         progress("nothing new to request")
         held_error(held)
@@ -1746,9 +1779,21 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
     held_error(held)
 
 
+def hold_digests(hold, images, low):
+    """The digests the hold file names: lines ending @digest, or HOST/REPOSITORY:TAG of an image in images."""
+    lines = [line.split()[0] for line in (Path(hold).read_text().splitlines() if hold else []) if line.strip()]
+    digests = {line.rpartition("@")[2] for line in lines if "@" in line}
+    for name in (line for line in lines if "@" not in line):  # HOST/REPOSITORY:TAG, as report lists it
+        found = {i["digest"] for i in images if f"{low}/{i['repository']}:{i['tag']}" == name}
+        if not found:  # a mistyped hold would otherwise send the image a person meant to stop
+            raise MirrorError(f"{name} is held, but is not in this send; check the name, nothing was requested")
+        digests |= found
+    return digests
+
+
 def held_error(held):
     if held:
-        raise Partial(f"{len(held)} image tag(s) held by the scan, not sent:\n  "
+        raise Partial(f"{len(held)} image tag(s) held, not sent:\n  "
                       + "\n  ".join(f"{i['repository']}:{i['tag']}" for i in held))
 
 
@@ -2159,7 +2204,8 @@ def build_parser():
     request_command.add_argument("--all", action="store_true", help="every synced catalog image (or MIRROR_RESEND_ALL=true)")
     dry_flag(request_command, "the images it would request and the stale send records it would prune")
     request_command.add_argument("--hold", type=Path, metavar="FILE",
-                                 help="send nothing at a digest FILE names (lines ending @digest: what the scan blocked); "
+                                 help="send nothing at a digest FILE names (lines ending @digest, or HOST/REPOSITORY:TAG of an image "
+                                      "in this send); "
                                       "exit 3 once the rest are sent")
 
     login_command = command(

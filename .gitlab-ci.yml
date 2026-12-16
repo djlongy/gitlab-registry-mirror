@@ -161,15 +161,29 @@ report:
           "${MIRROR_GITLAB_API_URL:-$CI_API_V4_URL}/projects/$CI_PROJECT_ID/packages/generic/registry-mirror-sbom/$version/$base"
         echo "kept: registry-mirror-sbom/$version/$base"
       done
-    # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD and PROJECT_CREATION_UPLOAD), each image's
-    # SBOM also goes to Dependency-Track as project <repository>, version <tag>@<digest>. A failure only warns.
+    # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD, PROJECT_CREATION_UPLOAD and
+    # PORTFOLIO_MANAGEMENT), each image's SBOM also goes to Dependency-Track as project <repository>, version
+    # <tag>@<digest>, under a parent project named for the registry organization. A failure only warns.
     - |
       if [ -n "$DTRACK_URL" ]; then
         while read -r reference; do
           name="${reference%@*}"; digest="${reference#*@}"; file="sbom/$(echo "$digest" | tr : -).cdx.json"
           [ -e "$file" ] || continue
           repository="${name%:*}"; tag="${name##*:}"; repository="${repository#*/}"  # without the registry host
-          if curl --fail-with-body --silent --show-error --output /dev/null --request POST \
+          organization="${repository%%/*}"
+          # The parent must exist before an upload names it, once per organization; 409 means it already does.
+          case " $parents " in *" $organization "*) ;; *)
+            parents="$parents $organization"
+            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --request PUT \
+              --header "X-Api-Key: $DTRACK_API_KEY" --header 'Content-Type: application/json' \
+              --data "{\"name\": \"$organization\", \"classifier\": \"APPLICATION\"}" "${DTRACK_URL%/}/api/v1/project")
+            case "$code" in
+              201|409) nested="$nested $organization" ;;
+              *) echo "Dependency-Track parent $organization: HTTP $code, uploading without it" ;;
+            esac ;;
+          esac
+          case " $nested " in *" $organization "*) set -- --form "parentName=$organization" ;; *) set -- ;; esac
+          if curl "$@" --fail-with-body --silent --show-error --output /dev/null --request POST \
               --header "X-Api-Key: $DTRACK_API_KEY" --form autoCreate=true --form "projectName=$repository" \
               --form "projectVersion=$tag@$digest" --form "bom=@$file" "${DTRACK_URL%/}/api/v1/bom"; then
             echo "Dependency-Track: $repository $tag"
@@ -254,6 +268,9 @@ sync:
         if [ ! -e sbom/blocked.txt ]; then echo "no sbom/blocked.txt from scan: nothing sent"; exit 1; fi
         cat sbom/blocked.txt sbom/missing.txt > held.txt 2> /dev/null || true
       fi
+      # A person pressing play can hold more: MIRROR_HOLD_IMAGES, Images from report's table. The job's
+      # variable box may take one line only, so spaces and commas separate them too.
+      if [ -n "$MIRROR_HOLD_IMAGES" ]; then printf '%s\n' "$MIRROR_HOLD_IMAGES" | tr ' ,' '\n\n' >> held.txt; fi
       status=0
       python3 mirror.py request --hold held.txt || status=$?
       if [ -n "$MIRROR_RESEND_IMAGES" ]; then

@@ -66,7 +66,7 @@ mkdir -p sbom
 : > sbom/blocked.txt
 grype_one() {  # FILE DIGEST
   echo "grype: $(grep -F "@$2" "$LIST" | head -n 1) ($1)"
-  run_tool grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o table -o "json=${1%.cdx.json}.grype.json" && return
+  run_tool grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o "json=${1%.cdx.json}.grype.json" && return
   # The gate holds by digest, so a blocked SBOM with no line in LIST must stop everything.
   grep -F "@$2" "$LIST" >> sbom/blocked.txt || {
     echo "no line in $LIST for $1"
