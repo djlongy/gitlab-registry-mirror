@@ -995,6 +995,18 @@ def digest_tag(tag, digest):
     return f"{tag[:115]}-{digest[7:19]}"
 
 
+def digest_tags(source, tags, digest):
+    """With MIRROR_DIGEST_TAGS, a digest tag for each of tags; none for a Helm repository chart."""
+    if not env_flag("MIRROR_DIGEST_TAGS") or CHART_SOURCE.fullmatch(source.partition("@")[0]):
+        return []
+    return [digest_tag(t, digest) for t in tags]
+
+
+def provenance_of(record):
+    """The provenance digest a ledger record names, with MIRROR_PROVENANCE; otherwise None, so none is sent."""
+    return record.get("provenance") if env_flag("MIRROR_PROVENANCE") else None
+
+
 def provenance_layout(index, source, digest, platform):
     """The provenance image for digest, the platform image of the upstream index at source
     (registry/repo:tag@sha256:...), whose exact bytes are index: an OCI layout and its digest."""
@@ -1163,8 +1175,7 @@ def sync(path, ledger_file, dry_run=False):
                 if f"{image['target']}:{tag}" in catalog_tags:
                     warn(f"{key} reports version {tag}, which images.txt pins or once pinned; not tagging it")
             tags = [tags[0], *[t for t in tags[1:] if f"{image['target']}:{t}" not in catalog_tags]]
-            if not CHART_SOURCE.fullmatch(image["source"].partition("@")[0]):
-                tags += [digest_tag(t, transfer) for t in tags]  # after the cache: a synced image gains them next run
+            tags += digest_tags(image["source"], tags, transfer)  # after the cache: a synced image gains them next run
             if key not in pinned:
                 # Recorded before the first copy, so a run that fails after it still protects the tag.
                 pinned.append(key)
@@ -1203,7 +1214,7 @@ def sync(path, ledger_file, dry_run=False):
                 copied += 1
                 changed.append({"repository": image["target"], "tag": tag, "digest": transfer})
             record = {"pin": pin(image), "digest": transfer, "tags": tags}
-            if platform and transfer != image["digest"] and not CHART_SOURCE.fullmatch(image["source"].partition("@")[0]):
+            if platform and env_flag("MIRROR_PROVENANCE") and transfer != image["digest"] and not CHART_SOURCE.fullmatch(image["source"].partition("@")[0]):
                 record["provenance"] = push_provenance(image, transfer, low, ledger, dry_run)
             ledger["synced"][key] = record
         except UsageError:
@@ -1477,7 +1488,7 @@ def wanted_images(path, ledger_file, entries, files_from, everything):
         tags = [t for t in record["tags"]
                 if everything or (sent.get(f"{image['target']}:{t}") or {}).get("digest") != record["digest"]]
         proof = provenance_tag(record["digest"])  # sent with its image, and again whenever it changes
-        if record.get("provenance") and (tags or (sent.get(f"{image['target']}:{proof}") or {}).get("digest") != record["provenance"]):
+        if provenance_of(record) and (tags or (sent.get(f"{image['target']}:{proof}") or {}).get("digest") != record["provenance"]):
             tags = [*tags, proof]
         if tags:
             found += [(low, image["target"], tag) for tag in tags]
@@ -1931,7 +1942,7 @@ def skopeo_login(host, side, user, password):
     verify = env_flag(f"{side}_TLS_VERIFY", True) if side else True
     tls = "true" if verify else "false"
     host_match = re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?", host)
-    user_match = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@+$\\-]{0,255}", user or "")  # Harbor robot$x+y, DOMAIN\user
+    user_match = re.fullmatch(r"[A-Za-z0-9_$][A-Za-z0-9_.@+$\\-]{0,255}", user or "")  # $app, Harbor robot$x+y, DOMAIN\user
     if not host_match:
         raise UsageError(f"{host} is not a registry host[:port], without scheme or path")
     if not user_match:
@@ -2125,8 +2136,8 @@ def build_parser():
         "verify-provenance", "check images in MIRROR_REGISTRY against the provenance images sync made beside them",
         "  {prog} verify-provenance                    # every catalog image\n"
         "  {prog} verify-provenance team/app:v1 team/db   # a tag, every tag of a repository",
-        "With MIRROR_PLATFORM, sync copies one platform's image out of the upstream index images.txt pins, and\n"
-        "pushes a provenance image beside it, tagged sha256-<image digest hex>.prov, holding the index's exact\n"
+        "With MIRROR_PLATFORM, sync copies one platform's image out of the upstream index images.txt pins. With\n"
+        "MIRROR_PROVENANCE=true as well, it pushes a provenance image beside it, tagged sha256-<image digest hex>.prov, holding the index's exact\n"
         "bytes. This reads only MIRROR_REGISTRY, so it runs offline on the high side. An image passes when\n"
         "images.txt pins it at its own digest (it crossed whole), or when its provenance image's index hashes\n"
         "to the digest it records, lists the image for its platform and, when images.txt names the image, is\n"

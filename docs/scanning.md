@@ -250,6 +250,18 @@ GRYPE_IMAGE=docker.io/anchore/grype:v0.121.3-debug scripts/scan.sh; echo "exit $
 python3 mirror.py report scan.txt --sbom-dir sbom    # the table the report job prints
 ```
 
+To scan what sync put in your registry instead, list it from the ledger first. `--all` takes every
+synced image; leave it out for only those not sent yet:
+
+```sh
+. ./.env && export MIRROR_LEDGER=ledger.json    # MIRROR_REGISTRY and its login, and the ledger to read
+./mirror.py login
+./mirror.py pending --synced --all > scan.txt
+SYFT_BIN=syft sh scripts/sbom.sh scan.txt
+GRYPE_BIN=grype sh scripts/scan.sh scan.txt
+./mirror.py report scan.txt --sbom-dir sbom
+```
+
 The scripts are POSIX `sh`, because the scanner images carry only busybox. CI calls them as
 `sh scripts/...` since those images have no `/bin/sh`. `tests/test_scripts.py` runs both scripts with
 stand-in Syft and Grype binaries.
