@@ -84,6 +84,16 @@ https://charts.jetstack.io/cert-manager:v1.15.0 charts/cert-manager
 
 Every run requests only what is new. To send chosen images again, open **Build > Pipelines > Run pipeline** and paste them into `MIRROR_RESEND_IMAGES`, one per line: `team/app:v1`, `team/app` (every tag) or `images.txt` lines as they are. `MIRROR_RESEND_ALL=true` sends every synced image. By hand: `python3 mirror.py request -T batch.txt`.
 
+### Test a change on a branch
+
+A protected branch other than the default one runs the whole pipeline as a test: `sync` copies into `MIRROR_REGISTRY` as usual (it is idempotent), the scan and `report` run, and `send` prints the request it would post, headers and JSON body, instead of posting it. The branch keeps its own ledger, `registry-mirror-ledger/v2-<branch slug>`, started from a copy of main's, so main's ledger and NiFi are never touched and the next run sends only what is new, as main would.
+
+1. **Settings > Repository > Protected branches**: protect a pattern such as `test/*`, maintainers only. Only a protected branch gets the registry login.
+2. `git checkout -b test/scan-sbom`, commit, and push.
+3. Once a merge request is open, pushes run only the merge request pipeline; run the branch's with **Build > Pipelines > Run pipeline**.
+
+The uploads to Dependency-Track and the SBOM packages are real, keyed by digest: the same image gives the same upload.
+
 ## Commands
 
 Global flags go before the command: `--catalog FILE` (default `images.txt`), `--ledger FILE|URL`, `--registry HOST`, `--source-registry HOST`, `-v`, `-q` (no progress on stderr) and `--version`. Progress and warnings go to stderr, data (`list`, `pending`, `check`, dry-run plans, `export -o -`) to stdout. Exit codes: 0 done, 1 failed, 2 wrong usage. `-n` is `--dry-run`: it prints what would happen and changes nothing, a ledger included. `mirror.py <command> -h` gives each command's flags in full, with examples. Link `mirror.py` as `registry-mirror` on your `PATH` and help and messages use that name.
@@ -136,7 +146,7 @@ A flag wins over its variable.
 - Each `MIRROR_REGISTRY` holds the repositories, or the push account may create them.
 - The low NiFi's PlanRegistryTransfer lists every `images.txt` target path in Allowed Repositories.
 - A registry outside `MIRROR_REGISTRY` and `MIRROR_SOURCE_REGISTRY` that `export` reads needs your own `skopeo login`.
-- In the pipeline: a protected default branch, **Pipelines must succeed**, a nightly schedule. A scan needs `grype.anchore.io` through the proxy, a GitHub release mirror or a copy at `GRYPE_DB_UPDATE_URL`, and `podman` on a shell runner.
+- In the pipeline: a protected default branch (any other protected branch is a [test](#test-a-change-on-a-branch)), **Pipelines must succeed**, a nightly schedule. A scan needs `grype.anchore.io` through the proxy, a GitHub release mirror or a copy at `GRYPE_DB_UPDATE_URL`, and `podman` on a shell runner.
 
 ## Behaviour
 
@@ -147,7 +157,7 @@ A flag wins over its variable.
 - `import` treats a directory as an inbox: each tar is removed once imported, and one that fails stays put. It checks every image before the first push, moves an existing tag as `docker push` does (`--no-clobber` refuses the whole tar before any push), and verifies each digest after the push.
 - `--rewrite-base-path` and `--strip-components` change the path on whichever side you pass them. Pass them on one side only.
 - With `MIRROR_REQUEST_URL`, `sync` ends with a `request`: one post naming every synced tag the ledger does not yet record as sent at that digest, copied this run or not (everything with `MIRROR_RESEND_ALL`). JSON body `{"registry", "images": [{"repository", "tag", "digest"}], "references"}`, header `X-Artifact-Type: container-images-request`. A failed post is a warning and is not recorded, so the next `sync` sends it. A tag `sync` copies back at a digest already sent (deleted or expired in `MIRROR_REGISTRY`) leaves `sent`, so it is asked for again: the high registry may have lost it too.
-- The ledger (`registry-mirror-ledger/v2/ledger.json` in the project's Package Registry in CI) keeps `synced` (what `sync` copied) and `sent`: per tag, the digest last sent to NiFi, when, and the pipeline URL. GitLab keeps older uploads for `MIRROR_LEDGER_KEEP_DAYS` (7), always the newest two. `request` prunes `sent` records past `MIRROR_LEDGER_RETENTION_DAYS` (365) once a newer digest supersedes them, keeping every still-current one. `export` and `import` never read or change it.
+- The ledger (`registry-mirror-ledger/v2/ledger.json` in the project's Package Registry in CI, `v2-<branch slug>` on a [test branch](#test-a-change-on-a-branch)) keeps `synced` (what `sync` copied) and `sent`: per tag, the digest last sent to NiFi, when, and the pipeline URL. GitLab keeps older uploads for `MIRROR_LEDGER_KEEP_DAYS` (7), always the newest two. `request` prunes `sent` records past `MIRROR_LEDGER_RETENTION_DAYS` (365) once a newer digest supersedes them, keeping every still-current one. `export` and `import` never read or change it.
 - HTTP 202 means NiFi took the request, not that it carries it: the low NiFi's PlanRegistryTransfer refuses a repository missing from its Allowed Repositories with the bulletin `Plan refused: <repo> is not in Allowed Repositories`. List every `images.txt` target path there (`org/*` covers an org).
 
 ## Out of scope

@@ -425,6 +425,19 @@ def ledger_location(path):
     return path.resolve().parent / ".mirror-ledger.json"
 
 
+def branch_test():
+    """The branch's slug in a CI job on a branch other than the default one, else empty. Such a branch
+    keeps its own ledger and posts nothing to NiFi, so it can run the whole pipeline without touching
+    main's."""
+    branch, default = os.environ.get("CI_COMMIT_BRANCH", ""), os.environ.get("CI_DEFAULT_BRANCH", "")
+    return os.environ.get("CI_COMMIT_REF_SLUG", "") if branch and default and branch != default else ""
+
+
+def ledger_version():
+    """The CI ledger's package version: v2 on the default branch, v2-<branch slug> on any other."""
+    return f"{LEDGER_VERSION}-{branch_test()}" if branch_test() else LEDGER_VERSION
+
+
 def package_request(method, data=None, url=None):
     """The ledger file in the project's generic packages, or url (a full URL, or a path under the
     project's packages API). MIRROR_LEDGER_TOKEN (a personal, project
@@ -439,7 +452,7 @@ def package_request(method, data=None, url=None):
                           "MIRROR_LEDGER_PROJECT or its URL (a CI job supplies all of them)")
     if not absolute:  # a path under the project's packages API; none means the ledger file
         url = (f"{api}/projects/{urllib.parse.quote(project, safe='')}/packages"
-               + (url or f"/generic/{LEDGER_PACKAGE}/{LEDGER_VERSION}/{LEDGER_NAME}"))
+               + (url or f"/generic/{LEDGER_PACKAGE}/{ledger_version()}/{LEDGER_NAME}"))
     say(f"+ {method} {url}")
     request = urllib.request.Request(url, data=data, method=method, headers={key: value})
     try:
@@ -457,7 +470,11 @@ def load_ledger(location, low, create=True):
     """The ledger for registry low (any registry when low is empty). None when there is none and create
     is false."""
     if location == "gitlab":
-        raw, shown = package_request("GET"), f"package {LEDGER_PACKAGE}/{LEDGER_VERSION}/{LEDGER_NAME}"
+        raw, shown = package_request("GET"), f"package {LEDGER_PACKAGE}/{ledger_version()}/{LEDGER_NAME}"
+        if raw is None and branch_test():  # a branch's first run starts from main's ledger, which it never writes
+            raw = package_request("GET", url=f"/generic/{LEDGER_PACKAGE}/{LEDGER_VERSION}/{LEDGER_NAME}")
+            if raw is not None:
+                progress(f"ledger: none at {shown}, starting from a copy of {LEDGER_VERSION}'s")
     elif isinstance(location, str):  # the pipeline's ledger by URL: read only, so it must exist
         raw, shown = package_request("GET", url=location), location
         if raw is None:
@@ -506,7 +523,7 @@ def prune_ledger(now=None):
         found = json.loads(package_request("GET", url=f"?package_type=generic&package_name={LEDGER_PACKAGE}") or b"[]")
         uploads = []
         for package in found:
-            if package["name"] != LEDGER_PACKAGE or package["version"] != LEDGER_VERSION:
+            if package["name"] != LEDGER_PACKAGE or package["version"] != ledger_version():
                 continue
             page = 1
             while True:
@@ -1733,6 +1750,11 @@ def notify(low, images):
         headers = {"Filename": payload.name, "Content-Type": "application/json", "X-Sha256": sha256(payload),
                    "X-Artifact-Type": "container-images-request", "X-Artifact-Format": "json", **ci_attributes(),
                    "X-Registry": header_value(low), "X-Image-Count": str(len(images))}
+        if branch_test():  # the ledger still records it, in the branch's own, as main's would
+            progress(f"branch {os.environ.get('CI_COMMIT_BRANCH')}: not posted to NiFi; the request it would post:")
+            print("\n".join(f"{name}: {value}" for name, value in headers.items()))
+            print(json.dumps(body, indent=2))
+            return
         bundle = ca_files("MIRROR_REQUEST_CA_BUNDLE") or ca_files()
         post(payload, headers, url, bundle[2] if bundle else [], ("--max-time", "30", "--retry", "2"),
              os.environ.get("MIRROR_REQUEST_TOKEN", "").strip() or None)
@@ -1783,7 +1805,8 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
                            for i in images})
     prune_sent(ledger)
     save_ledger(ledger_file, ledger)
-    progress(f"requested {len(images)} image tag(s) from {low}")
+    progress(f"{'recorded in the branch ledger, not posted:' if branch_test() else 'requested'} "
+             f"{len(images)} image tag(s) from {low}")
     held_error(held)
 
 

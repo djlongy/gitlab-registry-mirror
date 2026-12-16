@@ -59,6 +59,11 @@ class PipelineGraph(unittest.TestCase):
         # The scanner debug images have /busybox/sh and no /bin/sh, so a shebang alone does not run there.
         self.assertIn("- sh scripts/sbom.sh", job("sbom"))
         self.assertIn("- sh scripts/scan.sh", job("scan"))
+        self.assertIn("- sh scripts/dtrack.sh", job("report"))
+
+    def test_any_protected_branch_deploys_and_a_merge_request_pipeline_never_does(self):
+        # mirror.py keeps a branch other than the default one off main's ledger and NiFi.
+        self.assertIn("""- if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'""", job(".deployment"))
 
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")
