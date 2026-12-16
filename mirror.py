@@ -1287,6 +1287,14 @@ def print_risky(risky):
         print(f"\n{len(ranked) - RISK_ROWS} more not shown: each image's findings are in sbom/<digest>.grype.json.")
 
 
+def grype_matches(file):
+    """The matches in a Grype JSON report, none when there is no report; a broken one stops report."""
+    try:
+        return (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
+    except ValueError:  # an empty file is what Grype leaves when it is stopped part way
+        raise MirrorError(f"{file} is empty or broken, as a stopped scan leaves it: run scripts/scan.sh again") from None
+
+
 def report(listing, directory):
     """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
     listing (what scan read) with its findings by severity and
@@ -1305,7 +1313,7 @@ def report(listing, directory):
     rows, details, vulnerable, unread, risky = [], [], 0, 0, {}
     for reference in lines(Path(listing)):
         file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
-        found = (json.loads(file.read_text()).get("matches") or []) if file.exists() else []
+        found = grype_matches(file)
         counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
         add_risky(risky, reference.rpartition("@")[0], found)
         if reference in missing:

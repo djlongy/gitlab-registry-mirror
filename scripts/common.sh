@@ -28,6 +28,10 @@ check_settings() {
     '' | *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
     *) ;;
   esac
+  case "${MIRROR_PROGRESS_EVERY:-60}" in
+    '' | *[!0-9]* | 0*) echo "MIRROR_PROGRESS_EVERY must be a whole number of seconds above 0, not '$MIRROR_PROGRESS_EVERY'"; exit 1 ;;
+    *) ;;
+  esac
   case "${GRYPE_FAIL_ON:-critical}" in
     negligible | low | medium | high | critical) ;;
     *) echo "GRYPE_FAIL_ON must be negligible, low, medium, high or critical, not '$GRYPE_FAIL_ON'"; exit 1 ;;
@@ -91,7 +95,20 @@ run_tool() {
 # logs to a file of its own, printed whole once it ends, so lines from different images never mix. A file
 # ending .log is an image still running and becomes .done when it ends: jobs -p cannot count them, since
 # it keeps finished jobs until the shell reports them, and busybox sh has no wait -n.
+# While it waits, every MIRROR_PROGRESS_EVERY seconds (default 60) it names each image still running and for
+# how long, since an image's lines print only when it ends and a slow one would look like a hang.
 started=0
+waited=0
+running() {
+  waited=$((waited + 1))
+  [ $((waited % ${MIRROR_PROGRESS_EVERY:-60})) -eq 0 ] || return 0
+  now=$(date +%s)
+  for what in .scan-logs/*.what; do
+    [ -e "${what%.what}.log" ] || continue
+    read -r since label < "$what"
+    echo "still running: $label ($(((now - since) / 60)) min)"
+  done
+}
 printed() {
   for log in .scan-logs/*.done; do
     [ -e "$log" ] || continue
@@ -103,14 +120,21 @@ start() {  # COMMAND ARGS, run in the background
   while [ "$(find .scan-logs -name '*.log' | wc -l)" -ge "${MIRROR_SCAN_JOBS:-4}" ]; do
     sleep 1
     printed
+    running
   done
   log=".scan-logs/$(printf %05d "$started")"
   : > "$log.log"
+  echo "$(date +%s) $2" > "$log.what"  # when it started, and what (the image line, or its SBOM)
   # Under set -e, without the || a failed image would never become .done and would hold its slot.
   { "$@" >> "$log.log" 2>&1 < /dev/null || echo "exit $?: $*" >> "$log.log"; mv "$log.log" "$log.done"; } &
   started=$((started + 1))
 }
 finish() {
+  while [ -n "$(find .scan-logs -name '*.log')" ]; do
+    sleep 1
+    printed
+    running
+  done
   wait
   printed
 }

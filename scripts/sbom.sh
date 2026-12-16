@@ -52,14 +52,16 @@ make_sbom() {
   echo "sbom: $1"
   error=".scan-logs/$(basename "$3").err"
   for wait in 60 120 0; do
+    # Syft creates its output at the start and exits 0 when interrupted, so only a non-empty one is kept:
+    # an empty SBOM would be trusted by the next run.
     run_tool syft scan "registry:$2" --platform "${MIRROR_PLATFORM:-linux/amd64}" \
-      -o "cyclonedx-json=$3" 2> "$error" && return 0
+      -o "cyclonedx-json=$3.partial" 2> "$error" && [ -s "$3.partial" ] && mv "$3.partial" "$3" && return 0
     grep -qiE 'toomanyrequests|429 Too Many|TLS handshake timeout|i/o timeout|connection reset|unexpected EOF|Client.Timeout' "$error" \
       && [ "$wait" -gt 0 ] || break
     echo "rate limited or network error, trying again in ${wait} s: $1" >&2
     sleep "$wait"
   done
-  rm -f "$3"
+  rm -f "$3.partial"
   if grep -q 'application/vnd.cncf.helm' "$error"; then
     echo "chart, no packages to list: $1"
   else
@@ -75,7 +77,7 @@ while read -r line; do
   digest="${line#*@}"
   reference="${name%:*}@$digest"  # by digest, without the tag
   file="sbom/$(echo "$digest" | tr : -).cdx.json"
-  if [ -e "$file" ]; then
+  if [ -s "$file" ]; then  # an empty one, from a run stopped before this fix, is made again
     echo "sbom: $line has $file already"
     continue
   fi
