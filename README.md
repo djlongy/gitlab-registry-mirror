@@ -94,6 +94,8 @@ A protected branch other than the default one runs the whole pipeline as a test:
 
 The uploads to Dependency-Track and the SBOM packages are real, keyed by digest: the same image gives the same upload.
 
+The branch deploys to environment `mirror-low/<branch slug>`, main to `mirror-low`: **Operate > Environments** shows them apart, each send as a deployment. Scope the deployment variables to `mirror-low*` so a test branch gets them too.
+
 ## Commands
 
 Global flags go before the command: `--catalog FILE` (default `images.txt`), `--ledger FILE|URL`, `--registry HOST`, `--source-registry HOST`, `-v`, `-q` (no progress on stderr) and `--version`. Progress and warnings go to stderr, data (`list`, `pending`, `check`, dry-run plans, `export -o -`) to stdout. Exit codes: 0 done, 1 failed, 2 wrong usage. `-n` is `--dry-run`: it prints what would happen and changes nothing, a ledger included. `mirror.py <command> -h` gives each command's flags in full, with examples. Link `mirror.py` as `registry-mirror` on your `PATH` and help and messages use that name.
@@ -104,7 +106,7 @@ Global flags go before the command: `--catalog FILE` (default `images.txt`), `--
 | `add SOURCE TARGET` or `add -T FILE` | low | Resolves `registry/repo:tag` to its digest and adds the line to `images.txt`, one image or every image a list file names | `-T FILE` (repeatable, `-` is stdin), `--prefix PATH` |
 | `list` | low | Validates and lists the catalog | none |
 | `pending` | low | Lists catalog sources `sync` has not copied yet. `--synced`: images in `MIRROR_REGISTRY` not yet sent, as `registry/repo:tag@digest`, what the pipeline scans | `--all`, `--synced`, `--sbom-dir DIR` |
-| `report LIST` | low | Prints the scan of `LIST` as Markdown: findings per image, held or passed, the highest-risk findings, and why each held image is held | `--sbom-dir DIR` |
+| `report LIST` | low | Prints the scan of `LIST` as Markdown: findings per image, held or passed, the highest-risk findings, and why each held image is held | `--sbom-dir DIR`, `--junit FILE` (one test per image for GitLab's Tests tab) |
 | `check FILE...` | low | Fails when a Containerfile or manifest uses an image the catalog lacks; `-` reads stdin | none |
 | `sync` | low | Copies every catalog image into `MIRROR_REGISTRY` at its pinned digest, under its upstream tag. An image that fails does not stop the rest: exit 3 when some synced | `-n`, `--dry-run` |
 | `export IMAGE...` or `export --all` | low | Writes the named images, or every synced catalog image, to `NAME.tar` and `NAME.tar.sha256` | `--all`, `-T FILE` (`images.txt` lines work), `-o NAME.tar` or `-o -`, `--max-size SIZE`, `--staging-dir DIR`, `--rewrite-base-path ORG` or `--strip-components N`, `-n` |
@@ -135,7 +137,7 @@ A flag wins over its variable.
 | Optional | `MIRROR_REWRITE_BASE_PATH`, `MIRROR_STRIP_COMPONENTS` | none | Change the path on `export` or `import`: swap the first segment, or drop the first N (an integer). The NiFi processors keep their own boolean Strip Base Path property |
 | Webhook | `MIRROR_REQUEST_URL`, `MIRROR_REQUEST_TOKEN`, `MIRROR_REQUEST_CA_BUNDLE` | none | Where `sync` and `request` post the request for NiFi to pull images. Unset: `sync` only copies. Token sent as `Authorization: Bearer` |
 | Resend | `MIRROR_RESEND_IMAGES`, `MIRROR_RESEND_ALL` | none, `false` | Send these images again, or every synced image, as [above](#send-a-batch-again). `MIRROR_RESEND_ALL` also applies to `sync`, `request` and `export` by hand |
-| Pipeline | `MIRROR_SCAN`, `MIRROR_VULN_GATE`, `GRYPE_FAIL_ON`, `MIRROR_SCAN_JOBS`, `MIRROR_SEND_APPROVAL`, `MIRROR_JOB_TAG` | `false`, `false`, `critical`, `4`, `false`, any runner | Scan and report beside `send`; or hold each image with a finding at the threshold; images scanned at once; whether the send waits for a person; the runner tag. See [docs/scanning.md](docs/scanning.md) |
+| Pipeline | `MIRROR_SCAN`, `MIRROR_VULN_GATE`, `GRYPE_FAIL_ON`, `MIRROR_SCAN_JOBS`, `MIRROR_SEND_APPROVAL`, `MIRROR_JUNIT`, `MIRROR_JOB_TAG` | `false`, `false`, `critical`, `4`, `false`, `false`, any runner | Scan and report beside `send`; or hold each image with a finding at the threshold; images scanned at once; whether the send waits for a person; each scanned image in the pipeline's Tests tab, failed when held; the runner tag. See [docs/scanning.md](docs/scanning.md) |
 | Pipeline | `MIRROR_RESCAN`, `GRYPE_DB_UPDATE_URL`, `GRYPE_DB_CA_CERT`, `GRYPE_DB_MAX_ALLOWED_BUILT_AGE` | `false`, `grype.anchore.io`, system roots, `120h` | Scan every image again and sync nothing, for a nightly schedule. Where Grype gets its database (Anchore, a GitHub release mirror or a copy in a closed network), the CA it trusts there, and how old the database may be. Set per project, group or instance. See [docs/scanning.md](docs/scanning.md#grypes-vulnerability-database) |
 | Pipeline | `MIRROR_HOLD_IMAGES` | none | Set when pressing play on send: images from `report`'s Highest risk table to keep back. See [docs/scanning.md](docs/scanning.md#approving-the-send) |
 | Pipeline | `DTRACK_URL`, `DTRACK_API_KEY` | unset | When the scan runs, `report` also sends each scanned image's SBOM to Dependency-Track. See [docs/scanning.md](docs/scanning.md) |

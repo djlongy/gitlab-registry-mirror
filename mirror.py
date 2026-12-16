@@ -1326,7 +1326,54 @@ def grype_matches(file):
         raise MirrorError(f"{file} is empty or broken, as a stopped scan leaves it: run scripts/scan.sh again") from None
 
 
-def report(listing, directory):
+def write_junit(path, cases, level, gated):
+    """report's cases as a JUnit report for GitLab's Tests tab: one test per image, failed when the gate
+    holds it (or would, with MIRROR_VULN_GATE off), with the findings that hold it as the failure text."""
+    import xml.etree.ElementTree as ET
+
+    def xml_safe(text):  # XML 1.0 has no control characters: ElementTree writes them and GitLab rejects the file
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "?", text)
+    cases = [{**case, "reference": xml_safe(case["reference"]), "result": xml_safe(case["result"]),
+              "reasons": [xml_safe(reason) for reason in case["reasons"]]} for case in cases]
+    failed = sum(bool(case["reasons"]) for case in cases)
+    suites = ET.Element("testsuites")
+    suite = ET.SubElement(suites, "testsuite", name=f"image scan (gate at {level})",
+                          tests=str(len(cases)), failures=str(failed))
+    for case in cases:
+        repository, _, rest = case["reference"].partition("/")[2].rpartition("@")[0].rpartition(":")
+        counts = ", ".join(f"{n} {s.lower()}" for n, s in zip(case["counts"], SEVERITIES))
+        test = ET.SubElement(suite, "testcase", classname=repository, name=f"{rest}: {counts}")
+        if case["reasons"]:
+            failure = ET.SubElement(test, "failure", message=f"{case['result']}: {case['reasons'][0]}")
+            failure.text = "\n".join([case["reference"], f"{case['result']}, gate at {level}"
+                                       + ("" if gated else " (MIRROR_VULN_GATE is off: sent)")] + case["reasons"])
+        else:
+            ET.SubElement(test, "system-out").text = f"{case['reference']} {case['result']}"
+    ET.ElementTree(suites).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def scan_case(reference, file, found, missing, blocked, gate, held_as):
+    """One image's line in report: its findings by severity, its result, and why it is held (the findings
+    at GRYPE_FAIL_ON or worse, or no SBOM)."""
+    counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
+    reasons = []
+    if reference in missing:
+        result, reasons = f"{held_as}: no SBOM", ["Syft could not read the image"]
+    elif reference in blocked:
+        result = held_as
+        reasons = [f"{m['vulnerability'].get('id')} in "
+                   f"{m.get('artifact', {}).get('name')} {m.get('artifact', {}).get('version')}, "
+                   + (f"fixed in {', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
+                      if (m["vulnerability"].get("fix") or {}).get("state") == "fixed" else "no fix")
+                   for m in found if m["vulnerability"].get("severity") in gate]
+    elif file.exists():
+        result = "passed"
+    else:
+        result = "not scanned (no packages)"
+    return {"reference": reference, "counts": counts, "result": result, "reasons": reasons}
+
+
+def report(listing, directory, junit=None):
     """The scan as a Markdown table on stdout, for a person to read before the send: one row per image in
     listing (what scan read) with its findings by severity and
     whether it passed, then the findings at Grype risk RISK_SHOWN or more or known exploited, highest first, then
@@ -1341,26 +1388,17 @@ def report(listing, directory):
     gate = SEVERITIES[:SEVERITIES.index(level) + 1] if level in SEVERITIES else SEVERITIES + ("Negligible", "Unknown")
     gated = env_flag("MIRROR_VULN_GATE")
     held_as = "held" if gated else "sent, the gate would hold it"
-    rows, details, vulnerable, unread, risky = [], [], 0, 0, {}
+    risky, cases = {}, []
     for reference in lines(Path(listing)):
         file = directory / f"{reference.rpartition('@')[2].replace(':', '-')}.grype.json"
         found = grype_matches(file)
-        counts = [sum(m["vulnerability"].get("severity") == severity for m in found) for severity in SEVERITIES]
         add_risky(risky, reference.rpartition("@")[0], found)
-        if reference in missing:
-            result, unread = f"{held_as}: no SBOM", unread + 1
-        elif reference in blocked:
-            result, vulnerable = held_as, vulnerable + 1
-            details += [f"- `{reference}`: {m['vulnerability'].get('id')} in {m.get('artifact', {}).get('name')} "
-                        f"{m.get('artifact', {}).get('version')}, "
-                        + (f"fixed in {', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
-                           if (m["vulnerability"].get("fix") or {}).get("state") == "fixed" else "no fix")
-                        for m in found if m["vulnerability"].get("severity") in gate]
-        elif file.exists():
-            result = "passed"
-        else:
-            result = "not scanned (no packages)"
-        rows.append(f"| `{reference}` | " + " | ".join(map(str, counts)) + f" | {result} |")
+        cases.append(scan_case(reference, file, found, missing, blocked, gate, held_as))
+    rows = [f"| `{c['reference']}` | " + " | ".join(map(str, c["counts"])) + f" | {c['result']} |" for c in cases]
+    findings = [c for c in cases if c["reference"] in blocked and c["reference"] not in missing]  # missing wins
+    details = [f"- `{c['reference']}`: {reason}" for c in findings for reason in c["reasons"]]
+    vulnerable = len(findings)
+    unread = sum(c["reference"] in missing for c in cases)
     held, why = vulnerable + unread, f"{vulnerable} for findings, {unread} not scanned"
     if gated:
         print(f"## Scan: {len(rows) - held} of {len(rows)} image(s) can be sent, {held} held ({why})\n")
@@ -1373,6 +1411,8 @@ def report(listing, directory):
     print("|---|" + "---|" * len(SEVERITIES) + "---|")
     print("\n".join(rows))
     print_risky(risky)
+    if junit:
+        write_junit(junit, cases, level, gated)
     if details:
         print(f"\n### Why each {'held' if gated else 'flagged'} image is {'held' if gated else 'flagged'}\n\n"
               + "\n".join(details))
@@ -2303,6 +2343,8 @@ def build_parser():
     summary.add_argument("listing", type=Path, metavar="LIST", help="what scan read: registry/repo:tag@digest per line")
     summary.add_argument("--sbom-dir", type=Path, metavar="DIR", default=Path("sbom"),
                          help="the Grype reports, blocked.txt and missing.txt (default sbom)")
+    summary.add_argument("--junit", type=Path, metavar="FILE",
+                         help="also write FILE, a JUnit report for GitLab's Tests tab: one test per image, failed when held")
     check = command("check", "fail when a Containerfile or manifest uses an image the catalog lacks",
                     "  {prog} check Containerfile\n  helm template chart/ | {prog} check -")
     check.add_argument("files", nargs="+", help="Containerfiles, manifests or - for rendered YAML on stdin")
@@ -2389,7 +2431,7 @@ def main(argv=None):
             for image in catalog(args.catalog):
                 print(f"{image['source']} -> {image['target']}:{image['tag']}")
         elif args.command == "report":
-            report(args.listing, args.sbom_dir)
+            report(args.listing, args.sbom_dir, args.junit)
         elif args.command == "pending":
             (synced_images if args.synced else pending)(args.catalog, ledger_file, args.all, args.sbom_dir)
         else:
