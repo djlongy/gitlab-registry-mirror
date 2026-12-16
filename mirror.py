@@ -466,15 +466,22 @@ def package_request(method, data=None, url=None):
         raise MirrorError(f"{method} {url}: {error.reason}") from error
 
 
+def read_package_ledger():
+    """The CI ledger's bytes (None when there is none) and its name. A branch's first run starts from a
+    copy of main's ledger, which it never writes."""
+    raw, shown = package_request("GET"), f"package {LEDGER_PACKAGE}/{ledger_version()}/{LEDGER_NAME}"
+    if raw is None and branch_test():
+        raw = package_request("GET", url=f"/generic/{LEDGER_PACKAGE}/{LEDGER_VERSION}/{LEDGER_NAME}")
+        if raw is not None:
+            progress(f"ledger: none at {shown}, starting from a copy of {LEDGER_VERSION}'s")
+    return raw, shown
+
+
 def load_ledger(location, low, create=True):
     """The ledger for registry low (any registry when low is empty). None when there is none and create
     is false."""
     if location == "gitlab":
-        raw, shown = package_request("GET"), f"package {LEDGER_PACKAGE}/{ledger_version()}/{LEDGER_NAME}"
-        if raw is None and branch_test():  # a branch's first run starts from main's ledger, which it never writes
-            raw = package_request("GET", url=f"/generic/{LEDGER_PACKAGE}/{LEDGER_VERSION}/{LEDGER_NAME}")
-            if raw is not None:
-                progress(f"ledger: none at {shown}, starting from a copy of {LEDGER_VERSION}'s")
+        raw, shown = read_package_ledger()
     elif isinstance(location, str):  # the pipeline's ledger by URL: read only, so it must exist
         raw, shown = package_request("GET", url=location), location
         if raw is None:
@@ -513,6 +520,26 @@ def save_ledger(location, ledger):
     return True
 
 
+def ledger_uploads():
+    """(created_at, file id, package id) of every upload of this ledger version's file."""
+    # Each test branch adds a package version: ask for this one only, so it is never on a later page.
+    found = json.loads(package_request("GET", url=f"?package_type=generic&package_name={LEDGER_PACKAGE}"
+                                                  f"&package_version={ledger_version()}&per_page=100") or b"[]")
+    uploads = []
+    for package in found:
+        if package["name"] != LEDGER_PACKAGE or package["version"] != ledger_version():
+            continue
+        page = 1
+        while True:
+            batch = json.loads(package_request(
+                "GET", url=f"/{package['id']}/package_files?per_page=100&page={page}") or b"[]")
+            uploads += [(f["created_at"], f["id"], package["id"]) for f in batch if f["file_name"] == LEDGER_NAME]
+            if len(batch) < 100:
+                break
+            page += 1
+    return uploads
+
+
 def prune_ledger(now=None):
     """Delete uploads of the CI ledger older than MIRROR_LEDGER_KEEP_DAYS (default 7), always keeping the
     newest two. GitLab keeps every upload; an older one is a rollback point. A token that may not delete
@@ -520,20 +547,7 @@ def prune_ledger(now=None):
     days = float(os.environ.get("MIRROR_LEDGER_KEEP_DAYS") or 7)
     cutoff = (now or datetime.now(timezone.utc)).timestamp() - days * 86400
     try:
-        found = json.loads(package_request("GET", url=f"?package_type=generic&package_name={LEDGER_PACKAGE}") or b"[]")
-        uploads = []
-        for package in found:
-            if package["name"] != LEDGER_PACKAGE or package["version"] != ledger_version():
-                continue
-            page = 1
-            while True:
-                batch = json.loads(package_request(
-                    "GET", url=f"/{package['id']}/package_files?per_page=100&page={page}") or b"[]")
-                uploads += [(f["created_at"], f["id"], package["id"]) for f in batch if f["file_name"] == LEDGER_NAME]
-                if len(batch) < 100:
-                    break
-                page += 1
-        uploads.sort(reverse=True)
+        uploads = sorted(ledger_uploads(), reverse=True)
         old = [u for u in uploads[2:]
                if datetime.fromisoformat(u[0].replace("Z", "+00:00")).timestamp() < cutoff]
         for _, file, package in old:
@@ -1760,6 +1774,10 @@ def notify(low, images):
              os.environ.get("MIRROR_REQUEST_TOKEN", "").strip() or None)
 
 
+def request_done():
+    return "recorded in the branch ledger, not posted:" if branch_test() else "requested"
+
+
 def request(path, ledger_file, entries=(), files_from=None, everything=False, dry_run=False, hold=None):
     """Ask the low NiFi, through MIRROR_REQUEST_URL, to carry images in MIRROR_REGISTRY: the named ones,
     else every synced catalog image (everything), else those synced and not yet sent at that digest.
@@ -1805,8 +1823,7 @@ def request(path, ledger_file, entries=(), files_from=None, everything=False, dr
                            for i in images})
     prune_sent(ledger)
     save_ledger(ledger_file, ledger)
-    progress(f"{'recorded in the branch ledger, not posted:' if branch_test() else 'requested'} "
-             f"{len(images)} image tag(s) from {low}")
+    progress(f"{request_done()} {len(images)} image tag(s) from {low}")
     held_error(held)
 
 
