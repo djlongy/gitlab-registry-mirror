@@ -112,6 +112,8 @@ if __name__ == '__main__':
     REGISTRIES = {'low': mirror.required_env('E2E_LOW_REGISTRY'), 'high': mirror.required_env('E2E_HIGH_REGISTRY')}
     os.environ['MIRROR_REGISTRY_TLS_VERIFY'] = os.environ.get('E2E_TLS_VERIFY', 'true')
     os.environ['MIRROR_REGISTRY'] = REGISTRIES['low']
+    # The opt-in tags, so this run covers them; the unit tests cover the default, upstream tag only.
+    os.environ['MIRROR_DIGEST_TAGS'] = os.environ['MIRROR_PROVENANCE'] = 'true'
     os.environ.pop('CI_JOB_TOKEN', None)  # the ledger is a local file here, even inside a CI job
     with tempfile.TemporaryDirectory(prefix='registry-mirror-e2e-') as temporary:
         WORK = Path(temporary)

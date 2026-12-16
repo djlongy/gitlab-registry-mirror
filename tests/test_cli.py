@@ -170,6 +170,10 @@ class CliTest(MirrorCase):
         code, command, given = self.logged_in('login')
         self.assertEqual((code, command), (0, None), 'no username: no login')
 
+    def test_login_takes_a_username_that_starts_with_a_dollar(self):
+        code, command, given = self.logged_in('login', MIRROR_REGISTRY_USERNAME='$app', MIRROR_REGISTRY_PASSWORD='pw')
+        self.assertEqual((code, command[-3], given), (0, '$app', b'pw'))
+
     def test_login_without_an_account_or_with_a_bad_registry_is_a_usage_error(self):
         self.assertEqual(self.logged_in('login', 'docker.io')[0], 2)
         self.assertIn('needs -u USER', self.err.getvalue())

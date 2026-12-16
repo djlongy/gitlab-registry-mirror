@@ -161,7 +161,9 @@ class MirrorCase(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.stage = self.root / 'stage'
         self.stage.mkdir()
-        self.env = mock.patch.dict(os.environ, {'MIRROR_REGISTRY': LOW}, clear=True)
+        # Most tests cover the opt-in digest tags and provenance; DefaultsTest covers them off.
+        self.env = mock.patch.dict(os.environ, {'MIRROR_REGISTRY': LOW, 'MIRROR_DIGEST_TAGS': 'true',
+                                                'MIRROR_PROVENANCE': 'true'}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         for cached in (mirror.ca_files, mirror.cert_dir):
@@ -575,6 +577,36 @@ class MirrorTest(MirrorCase):
             post.reset_mock()
             self.assertEqual(self.cli('request'), 0)
             post.assert_not_called()
+
+    def test_by_default_sync_keeps_the_upstream_tag_and_an_older_ledger_sends_nothing_again(self):
+        del os.environ['MIRROR_DIGEST_TAGS'], os.environ['MIRROR_PROVENANCE']
+        os.environ['MIRROR_REQUEST_URL'] = 'https://nifi.example.internal/contentListener'
+        with Registry(self) as registry, mock.patch.object(mirror, 'notify') as post:
+            app, _ = self.two_images(registry)
+            self.catalog.write_text(f'docker.io/team/app:1.0@{app} team/app\n')
+            registry.tags[f'{LOW}/team/app:1.0'] = app
+            # A ledger from a run that sent 1.0, and from a later one that also made a digest tag and provenance.
+            self.ledger.write_text(json.dumps({'registry': LOW, 'pinned': ['team/app:1.0'],
+                                               'platforms': {f'{app}  1.0': [app, ['1.0']]},
+                                               'synced': {'team/app:1.0': {'pin': app, 'digest': app, 'provenance': app,
+                                                                           'tags': ['1.0', f'1.0-{app[7:19]}']}},
+                                               'sent': {'team/app:1.0': {'digest': app}}}))
+            with mock.patch.object(mirror, 'copy', side_effect=AssertionError('nothing to copy')):
+                self.assertEqual(self.cli('sync'), 0)
+            post.assert_not_called()
+            self.assertEqual(json.loads(self.ledger.read_text())['synced']['team/app:1.0']['tags'], ['1.0'])
+            self.assertEqual(self.cli('request'), 0)
+            post.assert_not_called()
+
+    def test_by_default_a_platform_image_gets_no_provenance_image(self):
+        del os.environ['MIRROR_PROVENANCE']
+        with Registry(self) as registry:
+            _, amd, _, skopeo, _ = self.platform_index(registry)
+            with skopeo:
+                self.assertEqual(self.cli('sync'), 0)
+            self.assertEqual(registry.tags[f'{LOW}/team/app:1.0'], amd)
+            self.assertNotIn('provenance', json.loads(self.ledger.read_text())['synced']['team/app:1.0'])
+            self.assertFalse([t for t in registry.tags if t.endswith('.prov')])
 
     def test_a_digest_tag_fits_the_tag_limit_and_pattern(self):
         digest = 'sha256:' + '0123456789ab' + 'f' * 52
