@@ -94,7 +94,7 @@ A protected branch other than the default one runs the whole pipeline as a test:
 
 The uploads to Dependency-Track and the SBOM packages are real, keyed by digest: the same image gives the same upload.
 
-The branch deploys to environment `mirror-low/<branch slug>`, main to `mirror-low`: **Operate > Environments** shows them apart, each send as a deployment. Scope the deployment variables to `mirror-low*` so a test branch gets them too.
+A test branch deploys to environment `mirror-low/dev`, main to `mirror-low/prod`: **Operate > Environments** shows them apart, each send as a deployment. Scope the deployment variables to `mirror-low*` so a test branch gets them too.
 
 ## Commands
 

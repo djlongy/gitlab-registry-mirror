@@ -5,11 +5,11 @@ workflow:
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
       when: never
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-    # A test branch gets an environment of its own, in the mirror-low folder, so its sends never show as
-    # main's. Scope the deployment variables to mirror-low* so both get them.
+    # Every test branch deploys to mirror-low/dev, so its sends never show as main's. Scope the deployment
+    # variables to mirror-low* so both get them.
     - if: '$CI_COMMIT_BRANCH'
       variables:
-        MIRROR_ENVIRONMENT: 'mirror-low/$CI_COMMIT_REF_SLUG'
+        MIRROR_ENVIRONMENT: 'mirror-low/dev'
 
 # verify checks the catalog. mirror copies it into MIRROR_REGISTRY, so every image is downloaded from
 # upstream once. scan reads the copies from there, and report prints its findings. send asks the low NiFi
@@ -18,7 +18,7 @@ workflow:
 stages: [verify, mirror, scan, send]
 variables:
   # The deployment environment. Operate > Environments lists every send to it: who, when, which commit.
-  MIRROR_ENVIRONMENT: 'mirror-low'
+  MIRROR_ENVIRONMENT: 'mirror-low/prod'
   PYTHON_IMAGE: 'docker.io/python@sha256:cd7c412d000912f29075a1b8803e43cb2f38bb67f104019df526df5ceaf30569'
   # Debug variants carry a busybox shell; the binaries are /syft and /grype. Point both at your mirror's
   # copies: replace registry.example.com here, or set SYFT_IMAGE and GRYPE_IMAGE as CI/CD variables.
