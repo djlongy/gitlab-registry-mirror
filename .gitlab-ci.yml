@@ -79,11 +79,14 @@ verify:
     # What sync copies next (the job token reads the ledger). Each Helm chart in it is downloaded and checked.
     - python3 mirror.py pending
 
-# The protected default branch of a deployment, the only place a pipeline copies, scans and sends.
+# A protected branch of a deployment, the only place a pipeline copies, scans and sends (a branch other
+# than the default one only pretends to send).
 # A project without a target registry is the source repository, not a deployment: nothing to do.
 .deployment:
   rules:
-    - if: '$CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_PROTECTED != "true"'
+    # Protected branches only: they get the registry login. Any branch but the default one is a test: it
+    # keeps its own ledger (v2-<branch>, started from main's) and send prints the request instead of posting.
+    - if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'
       when: never
     - if: '$MIRROR_REGISTRY == null || $MIRROR_REGISTRY == ""'
       when: never
@@ -164,34 +167,7 @@ report:
     # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD, PROJECT_CREATION_UPLOAD and
     # PORTFOLIO_MANAGEMENT), each image's SBOM also goes to Dependency-Track as project <repository>, version
     # <tag>@<digest>, under a parent project named for the registry organization. A failure only warns.
-    - |
-      if [ -n "$DTRACK_URL" ]; then
-        while read -r reference; do
-          name="${reference%@*}"; digest="${reference#*@}"; file="sbom/$(echo "$digest" | tr : -).cdx.json"
-          [ -e "$file" ] || continue
-          repository="${name%:*}"; tag="${name##*:}"; repository="${repository#*/}"  # without the registry host
-          organization="${repository%%/*}"
-          # The parent must exist before an upload names it, once per organization; 409 means it already does.
-          case " $parents " in *" $organization "*) ;; *)
-            parents="$parents $organization"
-            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --request PUT \
-              --header "X-Api-Key: $DTRACK_API_KEY" --header 'Content-Type: application/json' \
-              --data "{\"name\": \"$organization\", \"classifier\": \"APPLICATION\"}" "${DTRACK_URL%/}/api/v1/project")
-            case "$code" in
-              201|409) nested="$nested $organization" ;;
-              *) echo "Dependency-Track parent $organization: HTTP $code, uploading without it" ;;
-            esac ;;
-          esac
-          case " $nested " in *" $organization "*) set -- --form "parentName=$organization" ;; *) set -- ;; esac
-          if curl "$@" --fail-with-body --silent --show-error --output /dev/null --request POST \
-              --header "X-Api-Key: $DTRACK_API_KEY" --form autoCreate=true --form "projectName=$repository" \
-              --form "projectVersion=$tag@$digest" --form "bom=@$file" "${DTRACK_URL%/}/api/v1/bom"; then
-            echo "Dependency-Track: $repository $tag"
-          else
-            echo "Dependency-Track upload failed for $reference; its SBOM is kept in the package registry"
-          fi
-        done < scan.txt
-      fi
+    - sh scripts/dtrack.sh || echo "Dependency-Track: exit $?, see above; the report and send go on"
   artifacts:
     paths: [scan.txt, scan-summary.md, sbom/]
     expire_in: 1 week

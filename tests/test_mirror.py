@@ -265,6 +265,34 @@ class MirrorTest(MirrorCase):
             mirror.save_ledger('gitlab', ledger)
             self.assertEqual(mirror.load_ledger('gitlab', LOW)['sent'], ledger['sent'])
 
+    def test_a_branch_keeps_its_own_ledger_started_from_mains_and_never_writes_mains(self):
+        base = FakeGitLab.PACKAGES + '/generic/registry-mirror-ledger'
+        main = {'registry': LOW, 'synced': {}, 'sent': {'team/app:1.0': {'digest': 'sha256:' + 'a' * 64}}}
+        files = {f'{base}/v2/ledger.json': json.dumps(main).encode()}
+
+        def urlopen(request, **_):
+            if request.get_method() == 'PUT':
+                files[request.full_url] = request.data
+                return io.BytesIO(b'')
+            if request.full_url in files:
+                return io.BytesIO(files[request.full_url])
+            if '?package_type=generic' in request.full_url:
+                return io.BytesIO(b'[]')
+            raise mirror.urllib.error.HTTPError(request.full_url, 404, 'No', {}, None)
+
+        env = {'CI_JOB_TOKEN': 'job', 'CI_API_V4_URL': 'https://git.example/api/v4', 'CI_PROJECT_ID': '7',
+               'CI_DEFAULT_BRANCH': 'main', 'CI_COMMIT_BRANCH': 'feat/scan-sbom', 'CI_COMMIT_REF_SLUG': 'feat-scan-sbom'}
+        with mock.patch.dict(os.environ, env), mock.patch.object(mirror.urllib.request, 'urlopen', side_effect=urlopen):
+            ledger = mirror.load_ledger('gitlab', LOW)
+            self.assertEqual(ledger['sent'], main['sent'])  # its first run starts from main's
+            ledger['sent']['team/db:2'] = {'digest': 'sha256:' + 'b' * 64}
+            mirror.save_ledger('gitlab', ledger)
+            self.assertIn('team/db:2', mirror.load_ledger('gitlab', LOW)['sent'])  # then reads its own
+            os.environ['CI_COMMIT_BRANCH'] = 'main'
+            self.assertEqual(mirror.ledger_version(), 'v2')
+        self.assertEqual(json.loads(files[f'{base}/v2/ledger.json']), main)
+        self.assertIn('team/db:2', json.loads(files[f'{base}/v2-feat-scan-sbom/ledger.json'])['sent'])
+
     def test_an_older_ledger_moves_its_requested_and_tar_sent_digests_into_sent(self):
         app, db = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
         self.ledger.write_text(json.dumps({'registry': LOW, 'synced': {}, 'requested': {'team/app:1.0': app},
@@ -406,6 +434,18 @@ class MirrorTest(MirrorCase):
             self.assertNotIn('s3cret', ' '.join(args) + self.out.getvalue() + sys.stderr.getvalue())
             self.assertIn('--max-time', args)
             self.assertEqual(self.err.getvalue().count('posted to NiFi: container-images-request.json'), 1)
+
+    def test_a_branch_prints_the_request_it_would_post_and_posts_nothing(self):
+        os.environ.update({'CI_DEFAULT_BRANCH': 'main', 'CI_COMMIT_BRANCH': 'feat/scan-sbom',
+                           'CI_COMMIT_REF_SLUG': 'feat-scan-sbom', 'CI_JOB_TOKEN': ''})
+        with Registry(self) as registry:
+            app, _ = self.two_images(registry)
+            code, sent = self.webhook(registry)
+            self.assertEqual((code, sent), (0, []))
+            self.assertIn('X-Artifact-Type: container-images-request', self.out.getvalue())
+            self.assertIn(f'"digest": "{app}"', self.out.getvalue())
+            self.assertIn('not posted to NiFi', self.err.getvalue())
+            self.assertIn('team/app:1.0', mirror.load_ledger(self.ledger, LOW)['sent'])  # as main's would
 
     def test_webhook_carries_registry_count_and_no_ci_headers_outside_ci(self):
         with Registry(self) as registry:

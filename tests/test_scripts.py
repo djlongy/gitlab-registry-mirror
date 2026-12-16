@@ -141,6 +141,63 @@ class ScanScripts(unittest.TestCase):
         self.assertIn("exit 1: false", result.stdout)
         self.assertIn("second", result.stdout)
 
+    def dtrack(self, *args, **env):
+        """Run dtrack.sh with a stand-in curl that logs its arguments and answers PUT with $PARENT_CODE."""
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "curl").write_text(textwrap.dedent("""\
+            #!/bin/sh
+            printf '%s\\n' "$*" >> curl.log
+            for arg; do case $arg in @*) cat "${arg#@}" >> headers.log ;; esac; done
+            case "$*" in *"--request PUT"*) printf '%s' "${PARENT_CODE:-201}" ;; *bom=@*cccc*) exit 22 ;; esac
+            """))
+        (bin_dir / "curl").chmod(0o755)
+        env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "DTRACK_URL": "https://dt.example.com/",
+               "DTRACK_API_KEY": "s3cret", **env}
+        return self.run_script("dtrack.sh", *args, **env)
+
+    def test_dtrack_nests_each_image_under_its_organization_and_keeps_the_key_off_the_command_line(self):
+        other = "registry.example.com/infra/db:2@sha256:" + "e" * 64
+        self.write_list(GOOD, GOOD.replace(":1@", ":latest@"), other, CHART)
+        sbom = self.dir / "sbom"
+        sbom.mkdir()
+        for digest in ("a", "e"):
+            (sbom / f"sha256-{digest * 64}.cdx.json").write_text("{}")
+        result = self.dtrack()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.dir / "curl.log").read_text().splitlines()
+        self.assertEqual(len([c for c in calls if "--request PUT" in c]), 2)  # one parent per organization
+        posts = [c for c in calls if "/api/v1/bom" in c]
+        self.assertEqual(len(posts), 3)  # the chart has no SBOM
+        self.assertIn("projectName=team/app", posts[0])
+        self.assertIn("projectVersion=latest@sha256:" + "a" * 64, posts[1])
+        self.assertIn("parentName=infra", posts[2])
+        self.assertNotIn("s3cret", "".join(calls) + result.stdout + result.stderr)
+        self.assertIn("X-Api-Key: s3cret", (self.dir / "headers.log").read_text())
+
+    def test_dtrack_uploads_without_a_parent_it_cannot_make_and_warns_on_a_failed_upload(self):
+        self.write_list(GOOD, GONE)
+        (self.dir / "sbom").mkdir()
+        for digest in ("a", "c"):
+            (self.dir / "sbom" / f"sha256-{digest * 64}.cdx.json").write_text("{}")
+        result = self.dtrack(PARENT_CODE="403")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("HTTP 403, uploading without it", result.stdout)
+        self.assertNotIn("parentName", (self.dir / "curl.log").read_text())
+        self.assertIn("upload failed for " + GONE, result.stdout)
+
+    def test_dtrack_dry_run_and_settings(self):
+        self.write_list(GOOD)
+        (self.dir / "sbom").mkdir()
+        (self.dir / "sbom" / f"sha256-{'a' * 64}.cdx.json").write_text("{}")
+        result = self.dtrack("-n", DTRACK_API_KEY="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would upload: team/app 1@sha256:", result.stdout)
+        self.assertFalse((self.dir / "curl.log").exists())
+        self.assertEqual(self.dtrack(DTRACK_URL="").returncode, 0)
+        self.assertEqual(self.dtrack(DTRACK_API_KEY="").returncode, 1)
+        self.assertFalse((self.dir / "curl.log").exists())
+
     def test_bad_settings_and_usage(self):
         self.write_list(GOOD)
         for name in ("sbom.sh", "scan.sh"):

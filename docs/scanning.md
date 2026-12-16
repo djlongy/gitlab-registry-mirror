@@ -352,6 +352,8 @@ registry organization (the path's first part), which `report` creates when missi
 `PORTFOLIO_MANAGEMENT` on the key as well; without it the uploads still go, unnested. A project uploaded
 before the parent existed stays where it is. Dependency-Track keeps checking them
 against new advisories. A failed upload only warns: the SBOM is still in the package registry, and nothing is held for it.
+`scripts/dtrack.sh` does the upload, and runs the same way from a checkout after `scripts/sbom.sh`:
+`DTRACK_URL=... DTRACK_API_KEY=... sh scripts/dtrack.sh scan.txt` (`-n` lists the uploads and sends nothing).
 
 No Dependency-Track yet: [dependency-track-deploy](https://github.com/djlongy/dependency-track-deploy) runs one on
 OpenShift or Kubernetes, behind a proxy if needed, and creates the team whose API key this upload uses.
