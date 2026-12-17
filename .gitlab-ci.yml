@@ -2,9 +2,10 @@
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # The default branch always gets its deployment pipeline, even as the source of an open merge request.
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
       when: never
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     # Every test branch deploys to mirror-low/dev, so its sends never show as main's. Scope the deployment
     # variables to mirror-low* so both get them.
     - if: '$CI_COMMIT_BRANCH'
@@ -30,13 +31,22 @@ variables:
   # true scans each synced image (Syft SBOM, Grype) and reports it, beside send: a finding or a scan
   # that fails never stops an image. Grype needs its database: grype.anchore.io through the proxy, or a
   # copy you host (GRYPE_DB_UPDATE_URL). See docs/scanning.md.
-  MIRROR_SCAN: 'false'
+  MIRROR_SCAN:
+    value: 'false'
+    options: ['false', 'true']
+    description: 'true scans and reports each synced image beside send; a finding never stops it'
   # true turns the scan into a gate, and scans even with MIRROR_SCAN=false: send waits for report and holds
   # each image with a finding at GRYPE_FAIL_ON or worse, or one scan could not read. The rest go.
-  MIRROR_VULN_GATE: 'false'
+  MIRROR_VULN_GATE:
+    value: 'false'
+    options: ['false', 'true']
+    description: 'true holds each image with a finding at GRYPE_FAIL_ON, or one scan could not read'
   # true: send waits for a person to press play, after reading the report job's summary. false: it sends
   # as soon as the scan allows. A schedule with true waits too.
-  MIRROR_SEND_APPROVAL: 'false'
+  MIRROR_SEND_APPROVAL:
+    value: 'false'
+    options: ['false', 'true']
+    description: 'true makes send wait for a person to press play'
   # true: report also writes scan-junit.xml, and the pipeline's Tests tab lists each scanned image, failed
   # when the gate holds it (or would). false: the Markdown summary only.
   MIRROR_JUNIT:
@@ -110,6 +120,9 @@ verify:
     - if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'
       when: never
     - if: '$MIRROR_REGISTRY == null || $MIRROR_REGISTRY == ""'
+      when: never
+    # A trigger or multi-project pipeline gets none of it: sync, which the rest need, never runs there.
+    - if: '$CI_PIPELINE_SOURCE !~ /^(schedule|web|api|push)$/'
       when: never
 
 .gate: &gate
@@ -240,6 +253,13 @@ sync:
     # A CI job has no XDG_RUNTIME_DIR, so skopeo's default auth file is not writable.
     REGISTRY_AUTH_FILE: '$CI_PROJECT_DIR/.registry-auth.json'
   script:
+    # The rules compare each flag with "true" exactly; mirror.py would also read True, 1 or yes. Anything but
+    # true or false stops here, before a job the rules chose on that reading sends anything.
+    - |
+      for flag in MIRROR_SCAN MIRROR_VULN_GATE MIRROR_SEND_APPROVAL MIRROR_JUNIT MIRROR_RESCAN MIRROR_VERIFY MIRROR_RESEND_ALL; do
+        eval "value=\${$flag:-false}"
+        case $value in true | false) ;; *) echo "$flag must be true or false, not '$value'"; exit 1 ;; esac
+      done
     - python3 mirror.py login
     # One image that fails is a warning (exit 3), kept until scan.txt is written, so the rest go on.
     - |
@@ -254,6 +274,7 @@ sync:
   allow_failure:
     exit_codes: [3]
   artifacts:
+    when: always  # exit 3 still lists the images it did copy, for scan
     paths: [scan.txt, sbom/]
     expire_in: 1 week
   after_script:
@@ -285,7 +306,8 @@ sync:
     - |
       # Only the gate holds anything. send has no scan artifacts, and must not read a leftover file either.
       : > held.txt
-      if [ "$MIRROR_VULN_GATE" = true ]; then
+      # By job name: the variable box on a manual job could set MIRROR_VULN_GATE=false.
+      if [ "$CI_JOB_NAME" = send-gated ]; then
         # scan always writes blocked.txt (missing.txt only when an SBOM failed): without it, send nothing.
         if [ ! -e sbom/blocked.txt ]; then echo "no sbom/blocked.txt from scan: nothing sent"; exit 1; fi
         cat sbom/blocked.txt sbom/missing.txt > held.txt 2> /dev/null || true
@@ -307,8 +329,6 @@ sync:
   rules:
     - !reference [.deployment, rules]
     - if: '$MIRROR_RESCAN == "true"'  # a rescan reports only
-      when: never
-    - if: '$CI_PIPELINE_SOURCE !~ /^(schedule|web|api|push)$/'
       when: never
 
 send:

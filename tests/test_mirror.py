@@ -50,7 +50,7 @@ class FakeGitLab:
         self.test, self.uploads, self.deny_delete = test, [], False
 
     def urlopen(self, request, **_):
-        self.test.assertEqual(request.headers.get('Job-token'), 'job')
+        self.test.assertEqual(request.get_header('Job-token'), 'job')
         url, method = request.full_url.removeprefix(self.PACKAGES), request.get_method()
         newest = [u for u in self.uploads if u['file_name'] == 'ledger.json'][-1:]
         if url == '/generic/registry-mirror-ledger/v2/ledger.json' and method == 'PUT':
@@ -348,7 +348,7 @@ class MirrorTest(MirrorCase):
         requests = []
 
         def urlopen(request, **_):
-            requests.append((request.get_method(), request.full_url, request.headers.get('Private-token')))
+            requests.append((request.get_method(), request.full_url, request.get_header('Private-token')))
             return io.BytesIO(json.dumps(pipeline).encode())
 
         with Registry(self) as registry:
@@ -390,7 +390,7 @@ class MirrorTest(MirrorCase):
             self.assertIn(f'{LOW}/team/db:2', registry.tags)
             self.assertIn(f'copying: docker.io/team/db@{db} -> {LOW}/team/db:2', self.err.getvalue())
 
-    def webhook(self, registry, token=None, bundle=None, error=None):
+    def webhook(self, registry, token=None, bundle=None, error=None, status=b'200'):
         """Run sync with MIRROR_REQUEST_URL set; curl is mocked. Returns the curl calls and the payload sent."""
         os.environ['MIRROR_REQUEST_URL'] = 'https://nifi.example.internal:9099/contentListener'
         if token:
@@ -408,12 +408,22 @@ class MirrorTest(MirrorCase):
             headers = [args[i + 1] for i, a in enumerate(args) if a == '--header']
             sent.append((args, headers, json.loads(path.read_text()),
                          [Path(h[1:]).read_text() for h in headers if h.startswith('@')]))
-            return b'200'
+            return status
 
         real = mirror.run
         with mock.patch.object(mirror, 'run', side_effect=fake):
             code = self.cli('sync')
         return code, sent
+
+    def test_a_webhook_reply_other_than_2xx_records_nothing_as_sent(self):
+        with Registry(self) as registry:
+            self.two_images(registry)
+            code, sent = self.webhook(registry, status=b'302')
+            self.assertEqual((code, len(sent)), (0, 1), 'sync warns: the copies are done')
+            self.assertIn('HTTP 302, not accepted; nothing is recorded as sent', sys.stderr.getvalue())
+            self.assertEqual(json.loads(self.ledger.read_text())['sent'], {})
+            code, sent = self.webhook(registry)
+            self.assertEqual((code, len(sent)), (0, 1), 'the next run posts them again')
 
     def test_webhook_posts_once_after_a_sync_that_changed_images_as_a_send_delivery(self):
         with Registry(self) as registry:
@@ -715,6 +725,12 @@ class MirrorTest(MirrorCase):
                 (sboms / f'{name}.cdx.json').unlink()
                 self.assertEqual(self.cli('pending', '--all', '--sbom-dir', sboms), 0, 'no access: Syft makes it')
             self.assertIn('kept SBOM not read, Syft makes it again: GET x: HTTP 403', self.err.getvalue())
+            kept = {f'{name}.cdx.json': b'  \n'}
+            with mock.patch.dict(os.environ, env), mock.patch.object(mirror, 'package_request', side_effect=request):
+                self.assertEqual(self.cli('pending', '--all', '--sbom-dir', sboms), 0)
+            self.assertFalse((sboms / f'{name}.cdx.json').exists(), 'a kept SBOM that is not CycloneDX is not used')
+            self.assertEqual((sboms / 'kept.txt').read_text(), f'{name}.cdx.json\n', 'nor listed, so report uploads the new one')
+            self.assertIn(f'kept SBOM {name}.cdx.json is not a CycloneDX document', self.err.getvalue())
 
     # Export and import
 
@@ -887,6 +903,11 @@ class MirrorTest(MirrorCase):
                 self.assertEqual(self.cli('request', '--hold', hold), 1)
             post.assert_not_called()
             self.assertIn(f'{LOW}/team/db:9 is held, but is not in this send', self.err.getvalue())
+            hold.write_text(f'{LOW}/team/app:1.0@sha256:abc\n')
+            with mock.patch.object(mirror, 'notify') as post:
+                self.assertEqual(self.cli('request', '--hold', hold), 1)
+            post.assert_not_called()
+            self.assertIn("hold 'sha256:abc' is not a whole sha256: digest", self.err.getvalue())
 
     def report_fixture(self):
         sbom = self.root / 'sbom'
@@ -944,6 +965,12 @@ class MirrorTest(MirrorCase):
         self.assertEqual(failure.get('message'), 'sent, the gate would hold it: CVE-? in z? 1, no fix',
                          'a control character from a package name would make the file unreadable')
         self.assertIn('(MIRROR_VULN_GATE is off: sent)', failure.text, 'a flagged image fails too, so it never looks clean')
+        (sbom / f'sha256-{"a" * 64}.grype.json').unlink()  # Grype failed before writing its report
+        with mock.patch.dict(os.environ, {'MIRROR_VULN_GATE': 'true'}):
+            self.assertEqual(self.cli('report', listing, '--sbom-dir', sbom, '--junit', junit), 0)
+        failure = ElementTree.parse(junit).getroot().find('testsuite/testcase/failure')
+        self.assertEqual(failure.get('message'), "held: the scan blocked it without a finding to list: see the scan job's log",
+                         'a held image never shows as a passing test')
 
     def test_report_ranks_the_highest_risk_findings_known_exploited_first(self):
         listing, sbom, held, passed, *_ = self.report_fixture()

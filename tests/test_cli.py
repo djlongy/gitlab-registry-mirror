@@ -501,7 +501,7 @@ class CliTest(MirrorCase):
         seen = []
 
         def urlopen(request, **_):
-            seen.append((request.full_url, request.headers.get('Private-token')))
+            seen.append((request.full_url, request.get_header('Private-token')))
             return io.BytesIO(json.dumps({'registry': LOW, 'synced': {}, 'sent': {}, 'platforms': {}}).encode())
 
         env = {'MIRROR_LEDGER': 'gitlab', 'MIRROR_LEDGER_TOKEN': 'tok', 'MIRROR_LEDGER_PROJECT': 'infra/mirror',

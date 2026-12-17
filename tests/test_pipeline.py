@@ -118,11 +118,24 @@ class PipelineGraph(unittest.TestCase):
         finally:
             PIPELINE = original
 
-    def test_only_the_gate_reads_the_hold_lists(self):
+    def test_only_the_gate_reads_the_hold_lists_and_pressing_play_cannot_switch_it_off(self):
         script = job(".send")
-        self.assertIn(': > held.txt\n      if [ "$MIRROR_VULN_GATE" = true ]; then', script)
+        self.assertIn('if [ "$CI_JOB_NAME" = send-gated ]; then', script)
+        self.assertNotIn('"$MIRROR_VULN_GATE"', script, "a manual job's variable box could set it to false")
         self.assertEqual(script.count("cat sbom/blocked.txt sbom/missing.txt > held.txt"), 1)
-        self.assertLess(script.index('[ "$MIRROR_VULN_GATE" = true ]'), script.index("cat sbom/blocked.txt"))
+        self.assertLess(script.index('[ "$CI_JOB_NAME" = send-gated ]'), script.index("cat sbom/blocked.txt"))
+
+    def test_sync_keeps_its_scan_list_on_exit_3_and_stops_on_a_flag_that_is_not_true_or_false(self):
+        sync = job("sync")
+        self.assertIn("when: always  # exit 3", sync)
+        check = sync.split("- |\n", 1)[1].split("    - python3 mirror.py login", 1)[0]
+        for value, code in (("true", 0), ("false", 0), ("", 0), ("True", 1), ("1", 1)):
+            run = subprocess.run(["sh", "-c", check], env={"MIRROR_VULN_GATE": value, "PATH": os.environ["PATH"]},
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, code, value)
+
+    def test_no_deployment_job_runs_where_sync_cannot(self):
+        self.assertIn("""- if: '$CI_PIPELINE_SOURCE !~ /^(schedule|web|api|push)$/'\n      when: never""", job(".deployment"))
 
     def test_the_gate_sends_nothing_without_the_scan_result(self):
         self.assertIn('if [ ! -e sbom/blocked.txt ]; then echo "no sbom/blocked.txt from scan: nothing sent"; exit 1; fi',
