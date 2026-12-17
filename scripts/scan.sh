@@ -10,14 +10,15 @@ usage() {
   cat <<'EOF'
 Usage: scripts/scan.sh [-h] [-n] [LIST]
 
-Checks every sbom/*.cdx.json with Grype and writes sbom/<digest>.grype.json.
-Each image with a finding at GRYPE_FAIL_ON or worse is listed in
-sbom/blocked.txt, by its line in LIST (default scan.txt). Every finding counts,
-whether or not a fix exists: the only exception is an entry in .grype.yaml.
+Checks the SBOM of each image in LIST (default scan.txt) with Grype and writes
+sbom/<digest>.grype.json. An image with a finding at GRYPE_FAIL_ON or worse
+(Grype exit 2), or one Grype could not check (any other exit), is listed in
+sbom/blocked.txt by its lines in LIST. Every finding counts, whether or not a
+fix exists: the only exception is an entry in .grype.yaml. Any other SBOM in
+sbom/ is left alone.
 
 Exit 3 when an image is blocked or had no SBOM (sbom/missing.txt): a warning,
-and the gate holds only those. Exit 1 when there is no vulnerability database
-or a blocked SBOM has no line in LIST.
+and the gate holds only those. Exit 1 when there is no vulnerability database.
 
   -h  this help
   -n  dry run: list the SBOMs that would be checked, download nothing
@@ -47,9 +48,10 @@ for name in GRYPE_ONLY_FIXED GRYPE_ONLY_NOTFIXED GRYPE_IGNORE_WONTFIX GRYPE_CONF
 done
 
 if [ "$DRY_RUN" = true ]; then
-  for file in sbom/*.cdx.json; do
-    [ -e "$file" ] && echo "would check: $file"
-  done
+  while read -r line; do
+    file="sbom/$(echo "${line#*@}" | tr : -).cdx.json"
+    if [ -n "$line" ] && [ -s "$file" ]; then echo "would check: $file"; fi
+  done < "$LIST"
   exit 0
 fi
 
@@ -65,18 +67,36 @@ export GRYPE_DB_AUTO_UPDATE=false
 mkdir -p sbom
 : > sbom/blocked.txt
 grype_one() {  # FILE DIGEST
-  echo "grype: $(grep -F "@$2" "$LIST" | head -n 1) ($1)"
-  run_tool grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o "json=${1%.cdx.json}.grype.json" && return
-  # The gate holds by digest, so a blocked SBOM with no line in LIST must stop everything.
-  grep -F "@$2" "$LIST" >> sbom/blocked.txt || {
-    echo "no line in $LIST for $1"
-    echo "$1" >> .scan-logs/unmapped
-  }
+  line=$(grep -F "@$2" "$LIST" | head -n 1)
+  echo "grype: $line ($1)"
+  code=0
+  run_tool grype "sbom:$1" --fail-on "$GRYPE_FAIL_ON" -o "json=${1%.cdx.json}.grype.json" || code=$?
+  case $code in
+    0) return ;;
+    2) echo "grype exit 2: a finding at $GRYPE_FAIL_ON or worse, held: $line" ;;
+    *) echo "grype exit $code: the scan itself failed (not a finding), held: $line"
+       echo "$line" >> .scan-logs/errors ;;
+  esac
+  grep -F "@$2" "$LIST" >> sbom/blocked.txt  # every tag at that digest
 }
-for file in sbom/*.cdx.json; do
-  [ -e "$file" ] || continue
-  start grype_one "$file" "$(basename "$file" .cdx.json | sed 's/-/:/')"
-done
+# Only the images in LIST: an SBOM left in sbom/ from another run is not this run's to judge.
+seen=" "
+while read -r line; do
+  [ -n "$line" ] || continue
+  digest="${line#*@}"
+  case "$seen" in *" $digest "*) continue ;; esac
+  seen="$seen$digest "
+  file="sbom/$(echo "$digest" | tr : -).cdx.json"
+  [ -s "$file" ] || continue  # no SBOM: in sbom/missing.txt, or a chart with no packages
+  start grype_one "$file" "$digest"
+done < "$LIST"
 finish
-if [ -e .scan-logs/unmapped ]; then exit 1; fi
+# The reason for the exit code comes last, where a person reading the job log looks first.
+held=$(($(sort -u sbom/blocked.txt | wc -l)))
+echo "scan: $(($(echo "$seen" | wc -w))) image digest(s) in $LIST, $held image line(s) held"
+if [ -s .scan-logs/errors ]; then
+  echo "of those, Grype could not check these (held, not a finding; see each image's lines above):"
+  sed 's/^/  /' .scan-logs/errors
+fi
+if [ -s sbom/missing.txt ]; then echo "no SBOM, held: $(($(wc -l < sbom/missing.txt))) image line(s), see sbom/missing.txt"; fi
 if [ -s sbom/blocked.txt ] || [ -s sbom/missing.txt ]; then exit 3; fi

@@ -29,6 +29,7 @@ case $1 in db) [ "$2" = update ] && [ -n "${NO_DB:-}" ] && exit 1; exit 0 ;; esa
 for arg; do case $arg in json=*) out=${arg#json=} ;; esac; done
 echo '{"matches":[]}' > "$out"
 case $1 in *bbbb*) echo "ERROR discovered vulnerabilities at or above the severity threshold" >&2; exit 2 ;; esac
+case $1 in *eeee*) echo "ERROR failed to load SBOM" >&2; exit 1 ;; esac
 """
 
 
@@ -103,16 +104,31 @@ class ScanScripts(unittest.TestCase):
         (self.dir / "sbom" / "missing.txt").unlink()
         self.assertEqual(self.run_script("scan.sh").returncode, 0)
 
-    def test_scan_fails_without_a_database_or_a_list_line_for_a_blocked_sbom(self):
+    def test_scan_fails_without_a_database_and_leaves_an_sbom_not_in_the_list_alone(self):
         self.write_list(GOOD, BAD)
         self.run_script("sbom.sh")
         result = self.run_script("scan.sh", NO_DB="1")
         self.assertEqual(result.returncode, 1)
         self.assertIn("no vulnerability database", result.stdout)
-        self.write_list(GOOD)
+        self.write_list(GOOD)  # BAD's SBOM stays in sbom/, as a runner's reused build folder would keep it
         result = self.run_script("scan.sh")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("no line in scan.txt", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("team/db", result.stdout)
+
+    def test_each_grype_exit_code_is_logged_and_a_failed_scan_is_held_but_named_apart_from_a_finding(self):
+        error = "registry.example.com/team/err:1@sha256:" + "e" * 64
+        self.write_list(GOOD, BAD, error, GONE)
+        self.run_script("sbom.sh")
+        result = self.run_script("scan.sh", MIRROR_SCAN_JOBS="4")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(sorted((self.dir / "sbom" / "blocked.txt").read_text().splitlines()), sorted([BAD, error]))
+        self.assertIn(f"grype exit 2: a finding at critical or worse, held: {BAD}", result.stdout)
+        self.assertIn(f"grype exit 1: the scan itself failed (not a finding), held: {error}", result.stdout)
+        tail = result.stdout.rstrip().splitlines()[-4:]
+        self.assertEqual(tail, ["scan: 4 image digest(s) in scan.txt, 2 image line(s) held",
+                                "of those, Grype could not check these (held, not a finding; see each image's lines above):",
+                                f"  {error}",
+                                "no SBOM, held: 1 image line(s), see sbom/missing.txt"])
 
     def test_installed_tools_on_path_run_without_podman_or_docker(self):
         # A shell runner with syft and grype installed and no container engine: no SYFT_BIN or GRYPE_BIN.
