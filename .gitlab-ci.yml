@@ -80,12 +80,20 @@ variables:
   # with no digest has the pin job start a Renovate run on this project, which opens the merge request
   # that pins it. Empty: someone runs Renovate, or mirror.py add, by hand.
   MIRROR_RENOVATE_PROJECT: ''
+  MIRROR_VERIFY:
+    value: 'true'
+    options: ['true', 'false']
+    description: 'false skips verify (catalog check, unit tests, pending list), so sync starts at once'
 
 verify:
   stage: verify
   image: $PYTHON_IMAGE
   tags: [$MIRROR_JOB_TAG]
   dependencies: []
+  rules:
+    - if: '$MIRROR_VERIFY == "false"'
+      when: never
+    - when: on_success
   script:
     - python3 mirror.py list
     - python3 -m unittest discover -s tests -v
@@ -167,15 +175,15 @@ report:
   tags: [$MIRROR_JOB_TAG]
   needs: [scan]
   script:
-    # With MIRROR_JUNIT=true, scan-junit.xml puts one test per image in the pipeline's Tests tab, failed when held.
-    - if [ "$MIRROR_JUNIT" = true ]; then junit="--junit scan-junit.xml"; fi
-    - python3 mirror.py report scan.txt --sbom-dir sbom $junit | tee scan-summary.md
-    # Keep each image's SBOM and scan report, by digest, for audit. verify reads them back next time.
+    - python3 mirror.py report scan.txt --sbom-dir sbom | tee scan-summary.md
+    # Keep each image's SBOM and scan report, by digest, for audit. sync reads the SBOM back next time. One
+    # sync downloaded (sbom/kept.txt) is already there: uploading it again would only add a duplicate.
     - |
       for file in sbom/*.json; do
         [ -e "$file" ] || continue
         base=$(basename "$file"); version=${base%%.*}
-        curl ${CI_SERVER_TLS_CA_FILE:+--cacert "$CI_SERVER_TLS_CA_FILE"} --fail --silent --show-error \
+        if grep -qxF "$base" sbom/kept.txt 2>/dev/null; then continue; fi
+        curl ${CI_SERVER_TLS_CA_FILE:+--cacert "$CI_SERVER_TLS_CA_FILE"} --fail --silent --show-error --output /dev/null \
           --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$file" \
           "${MIRROR_GITLAB_API_URL:-$CI_API_V4_URL}/projects/$CI_PROJECT_ID/packages/generic/registry-mirror-sbom/$version/$base"
         echo "kept: registry-mirror-sbom/$version/$base"
@@ -186,12 +194,32 @@ report:
     - sh scripts/dtrack.sh || echo "Dependency-Track upload ended with exit $?, see above; the report and send go on"
   artifacts:
     paths: [scan.txt, scan-summary.md, sbom/]
-    reports:
-      junit: scan-junit.xml
     expire_in: 1 week
   rules:
     - !reference [.deployment, rules]
     - if: '$MIRROR_SCAN == "true" || $MIRROR_VULN_GATE == "true" || $MIRROR_RESCAN == "true"'
+
+# With MIRROR_JUNIT=true, one test per scanned image in the pipeline's Tests tab, failed when held. A job of
+# its own, so with it off no job declares a JUnit report the runner would look for and not find.
+report-junit:
+  stage: scan
+  environment:
+    name: $MIRROR_ENVIRONMENT
+    action: prepare
+  image: $PYTHON_IMAGE
+  tags: [$MIRROR_JOB_TAG]
+  needs: [report]
+  script:
+    - python3 mirror.py report scan.txt --sbom-dir sbom --junit scan-junit.xml > /dev/null
+  artifacts:
+    when: always
+    reports:
+      junit: scan-junit.xml
+    expire_in: 1 week
+  rules:
+    - if: '$MIRROR_JUNIT != "true"'
+      when: never
+    - !reference [report, rules]
 
 # A runner with python3, skopeo and curl. sync copies the catalog into MIRROR_REGISTRY: each image comes
 # from upstream once, and send and NiFi read it from there. It sends nothing itself. With MIRROR_SCAN it

@@ -1460,6 +1460,8 @@ def kept_sbom(digest, directory):
     if raw:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(raw)
+        with open(file.parent / "kept.txt", "a") as kept:  # report does not upload these again
+            kept.write(name + "\n")
         progress(f"kept SBOM: {file}")
 
 
