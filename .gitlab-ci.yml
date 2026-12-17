@@ -20,6 +20,9 @@ stages: [verify, mirror, scan, send]
 variables:
   # The deployment environment. Operate > Environments lists every send to it: who, when, which commit.
   MIRROR_ENVIRONMENT: 'mirror-low/prod'
+  # A shell runner before this flag's default turned on reports every failing job as exit 1, so
+  # allow_failure exit_codes [3] never matches and a partial success shows as failed. Harmless where on.
+  FF_USE_NEW_BASH_EVAL_STRATEGY: 'true'
   PYTHON_IMAGE: 'docker.io/python@sha256:cd7c412d000912f29075a1b8803e43cb2f38bb67f104019df526df5ceaf30569'
   # Debug variants carry a busybox shell; the binaries are /syft and /grype. Point both at your mirror's
   # copies: replace registry.example.com here, or set SYFT_IMAGE and GRYPE_IMAGE as CI/CD variables.

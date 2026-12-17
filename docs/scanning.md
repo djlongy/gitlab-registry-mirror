@@ -51,6 +51,10 @@ its reason, through a merge request (see [Exceptions](#exceptions)).
 A pipeline with a warning (exit 3) is a partial success: open the job and read which images it names. A
 failed job is a setup problem (no database, a bad setting) and affects every image.
 
+A shell runner can turn exit 3 into exit 1, so the job shows failed, not passed with warnings.
+The global variable `FF_USE_NEW_BASH_EVAL_STRATEGY: 'true'` in `.gitlab-ci.yml` passes the real code
+through. Keep it if you copy the pipeline.
+
 A held image stays unsent, so every pipeline scans it again from its kept SBOM. It is sent once a new
 digest, a newer database or an entry in `.grype.yaml` lets it pass. Merge request pipelines do not scan:
 nothing is copied or sent before the merge.
