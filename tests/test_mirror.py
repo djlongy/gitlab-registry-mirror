@@ -715,7 +715,7 @@ class MirrorTest(MirrorCase):
                 self.assertEqual(self.cli('pending', '--all', '--sbom-dir', sboms), 0)
             self.assertEqual(self.out.getvalue().splitlines(), [f'docker.io/team/app:1.0@{app}', f'docker.io/team/db:2@{db}'])
             name = f"{app.replace(':', '-')}"
-            self.assertEqual(seen, [f'https://git.example.internal/api/v4/projects/7/packages/generic/registry-mirror-sbom/{name}/{name}.cdx.json'],
+            self.assertEqual(seen, [f'https://git.example.internal/api/v4/projects/7/packages/generic/registry-mirror-sbom/v1/{name}.cdx.json'],
                              'an SBOM already in the directory is not fetched again')
             self.assertEqual((sboms / f'{name}.cdx.json').read_bytes(), b'{"bomFormat": "CycloneDX"}')
             self.assertEqual((sboms / 'kept.txt').read_text(), f'{name}.cdx.json\n',
@@ -731,6 +731,47 @@ class MirrorTest(MirrorCase):
             self.assertFalse((sboms / f'{name}.cdx.json').exists(), 'a kept SBOM that is not CycloneDX is not used')
             self.assertEqual((sboms / 'kept.txt').read_text(), f'{name}.cdx.json\n', 'nor listed, so report uploads the new one')
             self.assertIn(f'kept SBOM {name}.cdx.json is not a CycloneDX document', self.err.getvalue())
+
+    def test_sync_prunes_kept_sboms_of_digests_it_no_longer_lists_and_the_old_per_digest_versions(self):
+        with Registry(self) as registry:
+            app, db = self.two_images(registry)
+            name = lambda digest, kind: f"{digest.replace(':', '-')}.{kind}.json"
+            gone = 'sha256:' + 'e' * 64
+            files = {1: name(app, 'cdx'), 2: name(app, 'grype'), 3: name(db, 'cdx'), 4: name(gone, 'cdx'), 5: name(gone, 'grype')}
+            calls = []
+
+            def request(method, data=None, url=None):
+                calls.append((method, url))
+                url = url.removeprefix('https://git.example.internal/api/v4/projects/7/packages')
+                if url.startswith('?package_type=generic'):
+                    return json.dumps([{'id': 30, 'name': 'registry-mirror-sbom', 'version': 'v1'},
+                                       {'id': 31, 'name': 'registry-mirror-sbom', 'version': gone.replace(':', '-')},
+                                       {'id': 32, 'name': 'registry-mirror-sbom-other', 'version': 'v1'},
+                                       {'id': 33, 'name': 'registry-mirror-sbom', 'version': 'v2'}]).encode()
+                if url.startswith('/30/package_files?'):
+                    return json.dumps([{'id': i, 'file_name': f} for i, f in files.items()]).encode()
+                return b''
+
+            env = {'CI_API_V4_URL': 'https://git.example.internal/api/v4', 'CI_PROJECT_ID': '7',
+                   'MIRROR_LEDGER_PROJECT': '99'}  # report uploads to CI_PROJECT_ID, so prune does too
+            with mock.patch.dict(os.environ, env), mock.patch.object(mirror, 'package_request', side_effect=request):
+                self.assertEqual(self.cli('sync'), 0)
+            self.assertTrue(all(url.startswith('https://git.example.internal/api/v4/projects/7/packages') for _, url in calls))
+            deleted = [url.rsplit('/packages', 1)[1] for method, url in calls if method == 'DELETE']
+            self.assertEqual(deleted, ['/30/package_files/4', '/30/package_files/5', '/31'],
+                             'only the dropped digest and the old layout go; another package or version is never touched')
+            self.assertIn('pruned 2 file(s) of images sync no longer lists, and 1 old per-digest version(s)', self.err.getvalue())
+            calls.clear()
+            with mock.patch.dict(os.environ, {**env, 'CI_COMMIT_BRANCH': 'try', 'CI_DEFAULT_BRANCH': 'main',
+                                              'CI_COMMIT_REF_SLUG': 'try'}), \
+                    mock.patch.object(mirror, 'package_request', side_effect=request):
+                self.cli('sync')
+            self.assertEqual([c for c in calls if c[0] == 'DELETE' or 'registry-mirror-sbom' in c[1]], [],
+                             "a test branch's sync never prunes main's SBOMs")
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                    mirror, 'package_request', side_effect=mirror.MirrorError('DELETE x: HTTP 403')):
+                self.assertEqual(self.cli('sync'), 0, 'a prune that fails only warns')
+            self.assertIn('kept SBOMs not pruned: DELETE x: HTTP 403', self.err.getvalue())
 
     # Export and import
 

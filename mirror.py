@@ -43,6 +43,7 @@ INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.di
 CHART_CONFIG = "application/vnd.cncf.helm.config.v1+json"
 CHART_LAYERS = ("application/vnd.cncf.helm.chart.content.v1.tar+gzip", "application/vnd.cncf.helm.chart.provenance.v1.prov")
 SBOM_PACKAGE = "registry-mirror-sbom"  # the sync job keeps each image's SBOM and scan report here, by digest
+SBOM_VERSION = "v1"  # one package version, one file name per digest: sync prunes digests it no longer lists
 LEDGER_PACKAGE, LEDGER_VERSION, LEDGER_NAME = "registry-mirror-ledger", "v2", "ledger.json"
 EXPORT_INDEX = "export.json"
 DOWNLOAD_LIMIT = 512 << 20  # a Helm repository index or chart; the largest public indexes are tens of MiB
@@ -1257,6 +1258,7 @@ def sync(path, ledger_file, dry_run=False):
     ledger["platforms"] = platforms
     if json.dumps(ledger, sort_keys=True) != loaded and not dry_run:
         save_ledger(ledger_file, ledger)
+    prune_unlisted_sboms(images, ledger, dry_run)
     if dry_run:
         progress(f"dry run: {copied} tag(s) of {len(images)} image(s) would be copied into {low}, nothing changed")
     else:
@@ -1443,6 +1445,53 @@ def pending(path, ledger_file, everything=False, sbom_dir=None):
         raise MirrorError(f"{len(failed)} chart(s) sync cannot download:\n  " + "\n  ".join(failed))
 
 
+def package_pages(query):
+    """Every entry of a paged packages API list at query, a URL or a path under the packages URL."""
+    entries, page = [], 1
+    while True:
+        batch = json.loads(package_request("GET", url=f"{query}&per_page=100&page={page}") or b"[]")
+        entries += batch
+        if len(batch) < 100:
+            return entries
+        page += 1
+
+
+def prune_sboms(keep):
+    """Delete each kept SBOM and scan report whose digest is not in keep (the digests sync lists), and every
+    sha256-<hex> version of the package (one per digest, the layout before it); any other version stays. Only main's sync prunes: a
+    test branch's ledger lists other images. The files are a cache, so a wrong delete only makes Syft run
+    again. A token that may not delete leaves them with a warning."""
+    api = (os.environ.get("MIRROR_GITLAB_API_URL") or os.environ.get("CI_API_V4_URL") or "").rstrip("/")
+    project = os.environ.get("CI_PROJECT_ID", "")
+    if branch_test() or not keep or not (api and project):
+        return
+    packages_url = f"{api}/projects/{project}/packages"  # report's project, never MIRROR_LEDGER_PROJECT
+    try:
+        packages = [p for p in package_pages(f"{packages_url}?package_type=generic&package_name={SBOM_PACKAGE}")
+                    if p["name"] == SBOM_PACKAGE]
+        stale = [(p["id"], f["id"]) for p in packages if p["version"] == SBOM_VERSION
+                 for f in package_pages(f"{packages_url}/{p['id']}/package_files?")
+                 if f["file_name"].split(".")[0].replace("-", ":", 1) not in keep]
+        old = [p["id"] for p in packages if re.fullmatch(r"sha256-[0-9a-f]{64}", p["version"] or "")]
+        for package, file in stale:
+            package_request("DELETE", url=f"{packages_url}/{package}/package_files/{file}")
+        for package in old:
+            package_request("DELETE", url=f"{packages_url}/{package}")
+        if stale or old:
+            progress(f"kept SBOMs: pruned {len(stale)} file(s) of images sync no longer lists"
+                     + (f", and {len(old)} old per-digest version(s)" if old else ""))
+    except MirrorError as error:
+        warn(f"kept SBOMs not pruned: {error}")
+
+
+def prune_unlisted_sboms(images, ledger, dry_run):
+    """prune_sboms keeping every digest sync lists: each catalog image's pin and what it synced."""
+    if dry_run:
+        return
+    keys = {f"{i['target']}:{i['tag']}" for i in images}
+    prune_sboms({r.get("digest") for k, r in ledger["synced"].items() if k in keys} | {i["digest"] for i in images})
+
+
 def kept_sbom(digest, directory):
     """Download the SBOM the sync job kept for digest into directory, unless it is there already. The sbom
     job then makes only the missing ones. Not kept, or no access: nothing, and Syft makes it."""
@@ -1455,7 +1504,7 @@ def kept_sbom(digest, directory):
     if not (api and project):
         return
     try:
-        raw = package_request("GET", url=f"{api}/projects/{project}/packages/generic/{SBOM_PACKAGE}/{name.split('.')[0]}/{name}")
+        raw = package_request("GET", url=f"{api}/projects/{project}/packages/generic/{SBOM_PACKAGE}/{SBOM_VERSION}/{name}")
     except MirrorError as error:
         warn(f"kept SBOM not read, Syft makes it again: {error}")
         return

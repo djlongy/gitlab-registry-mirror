@@ -192,17 +192,18 @@ report:
   needs: [scan]
   script:
     - python3 mirror.py report scan.txt --sbom-dir sbom | tee scan-summary.md
-    # Keep each image's SBOM and scan report, by digest, for audit. sync reads the SBOM back next time. One
-    # sync downloaded (sbom/kept.txt) is already there: uploading it again would only add a duplicate.
+    # Keep each image's SBOM and scan report in one package version, named by digest: sync reads the SBOM
+    # back next time and prunes digests it no longer lists. One sync downloaded (sbom/kept.txt) is already
+    # there: uploading it again would only add a duplicate.
     - |
       for file in sbom/*.json; do
         [ -e "$file" ] || continue
-        base=$(basename "$file"); version=${base%%.*}
+        base=$(basename "$file")
         if grep -qxF "$base" sbom/kept.txt 2>/dev/null; then continue; fi
         curl ${CI_SERVER_TLS_CA_FILE:+--cacert "$CI_SERVER_TLS_CA_FILE"} --fail --silent --show-error --output /dev/null \
           --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$file" \
-          "${MIRROR_GITLAB_API_URL:-$CI_API_V4_URL}/projects/$CI_PROJECT_ID/packages/generic/registry-mirror-sbom/$version/$base"
-        echo "kept: registry-mirror-sbom/$version/$base"
+          "${MIRROR_GITLAB_API_URL:-$CI_API_V4_URL}/projects/$CI_PROJECT_ID/packages/generic/registry-mirror-sbom/v1/$base"
+        echo "kept: registry-mirror-sbom/v1/$base"
       done
     # With DTRACK_URL (and a masked DTRACK_API_KEY with BOM_UPLOAD, PROJECT_CREATION_UPLOAD and
     # PORTFOLIO_MANAGEMENT), each image's SBOM also goes to Dependency-Track as project <repository>, version

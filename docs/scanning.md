@@ -135,7 +135,7 @@ ships: Renovate's bump makes it unnecessary, and an empty list is the normal sta
 |---|---|---|
 | Job artifacts of `sbom`, `scan` and `report` | `sbom/sha256-<hex>.cdx.json`, `sbom/sha256-<hex>.grype.json`, `scan-summary.md` | 1 week |
 | Job artifacts of `scan` | `sbom/blocked.txt` (images with a finding at `GRYPE_FAIL_ON`), `sbom/missing.txt` (no SBOM could be made). `send-gated` holds both | 1 week |
-| Package registry, package `registry-mirror-sbom`, version `sha256-<hex>` | The same files, uploaded by `report`, held images included. An SBOM `sync` downloaded is not uploaded again; each scan uploads its `.grype.json` again | Until deleted: one version per image digest ever scanned. Set **Settings > Packages and registries > Package registry cleanup policy > Number of duplicate assets to keep** to `1` to keep only the latest scan of each |
+| Package registry, package `registry-mirror-sbom`, version `v1` | The same files, uploaded by `report`, held images included, named by digest. An SBOM `sync` downloaded is not uploaded again; each scan uploads its `.grype.json` again | While `sync` lists the image: main's `sync` deletes the files of digests no longer in `images.txt`, and any older per-digest version. Set **Settings > Packages and registries > Package registry cleanup policy > Number of duplicate assets to keep** to `1` to keep only the latest scan of each |
 
 Find them under **Deploy > Package registry**. Nothing is uploaded when `scan` fails, because `report`
 does not run. `sync` downloads the kept SBOM of each image it lists, so Syft does not make it again. The
