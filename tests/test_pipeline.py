@@ -23,6 +23,10 @@ def needs(name):
 
 
 class PipelineGraph(unittest.TestCase):
+    def test_a_shell_runner_passes_exit_3_through_so_a_warning_is_not_a_failure(self):
+        self.assertIn("exit_codes: [3]", PIPELINE)
+        self.assertRegex(job("variables"), r"(?m)^  FF_USE_NEW_BASH_EVAL_STRATEGY: 'true'$")
+
     def test_send_needs_only_sync_so_a_scan_never_delays_or_stops_it(self):
         self.assertEqual(needs("send"), ["sync"])
 
@@ -104,7 +108,8 @@ class PipelineGraph(unittest.TestCase):
         # A deployment sets its own defaults (MIRROR_JUNIT: 'true', say): the tests check the graph, not the choice.
         global PIPELINE
         original = PIPELINE
-        flags = re.findall(r"^  ([A-Z_]+):(?:\n    value:)? '(true|false)'$", original, re.M)
+        flags = [(name, value) for name, value in re.findall(r"^  ([A-Z_]+):(?:\n    value:)? '(true|false)'$", original, re.M)
+                 if not name.startswith("FF_")]  # runner feature flags are not a deployment choice
         self.assertIn("MIRROR_JUNIT", [name for name, _ in flags])
         others = [name for name in unittest.defaultTestLoader.getTestCaseNames(PipelineGraph)
                   if name != "test_flipping_any_true_false_default_breaks_none_of_these_tests"]
