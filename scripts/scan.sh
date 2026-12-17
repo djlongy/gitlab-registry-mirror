@@ -39,7 +39,7 @@ export GRYPE_FAIL_ON="${GRYPE_FAIL_ON:-critical}"
 
 # Grype reads these from the environment, and each drops findings from the gate, so a pipeline variable
 # cannot weaken it.
-for name in GRYPE_ONLY_FIXED GRYPE_ONLY_NOTFIXED GRYPE_IGNORE_WONTFIX GRYPE_CONFIG; do
+for name in GRYPE_ONLY_FIXED GRYPE_ONLY_NOTFIXED GRYPE_IGNORE_WONTFIX GRYPE_CONFIG GRYPE_EXCLUDE GRYPE_VEX_DOCUMENTS; do
   if env | grep -q "^$name="; then
     echo "$name is ignored: every finding counts, see docs/scanning.md"
     unset "$name"

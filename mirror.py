@@ -454,7 +454,8 @@ def package_request(method, data=None, url=None):
         url = (f"{api}/projects/{urllib.parse.quote(project, safe='')}/packages"
                + (url or f"/generic/{LEDGER_PACKAGE}/{ledger_version()}/{LEDGER_NAME}"))
     say(f"+ {method} {url}")
-    request = urllib.request.Request(url, data=data, method=method, headers={key: value})
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_unredirected_header(key, value)  # never sent on to object storage a download redirects to
     try:
         with urllib.request.urlopen(request, timeout=600, context=tls_context()) as response:
             return response.read()
@@ -1365,7 +1366,8 @@ def scan_case(reference, file, found, missing, blocked, gate, held_as):
                    f"{m.get('artifact', {}).get('name')} {m.get('artifact', {}).get('version')}, "
                    + (f"fixed in {', '.join(m['vulnerability']['fix'].get('versions') or ['?'])}"
                       if (m["vulnerability"].get("fix") or {}).get("state") == "fixed" else "no fix")
-                   for m in found if m["vulnerability"].get("severity") in gate]
+                   for m in found if m["vulnerability"].get("severity") in gate] \
+            or ["the scan blocked it without a finding to list: see the scan job's log"]
     elif file.exists():
         result = "passed"
     else:
@@ -1457,12 +1459,20 @@ def kept_sbom(digest, directory):
     except MirrorError as error:
         warn(f"kept SBOM not read, Syft makes it again: {error}")
         return
-    if raw:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(raw)
-        with open(file.parent / "kept.txt", "a") as kept:  # report does not upload these again
-            kept.write(name + "\n")
-        progress(f"kept SBOM: {file}")
+    if not raw:
+        return
+    try:
+        usable = json.loads(raw).get("bomFormat") == "CycloneDX"
+    except (ValueError, AttributeError):
+        usable = False
+    if not usable:  # Syft makes it again, and report uploads that one over it
+        warn(f"kept SBOM {name} is not a CycloneDX document, Syft makes it again")
+        return
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(raw)
+    with open(file.parent / "kept.txt", "a") as kept:  # report does not upload these again
+        kept.write(name + "\n")
+    progress(f"kept SBOM: {file}")
 
 
 SIZE_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4,
@@ -1786,7 +1796,10 @@ def post(path, headers, url, trust, limits, token=None):
         status = run("curl", "--http1.1", *trust, "--fail", "--show-error", "--silent", "--connect-timeout", "15",
                      *limits, "--request", "POST", "--output", "/dev/null", "--write-out", "%{http_code}",
                      *[item for header in lines for item in ("--header", header)], "--upload-file", str(path), url)
-    progress(f"posted to NiFi: {path.name} -> {shown} (HTTP {status.decode().strip()}, {path.stat().st_size} bytes)")
+    code = status.decode().strip()
+    if not code.startswith("2"):  # --fail passes a redirect, such as a proxy's login page, as success
+        raise MirrorError(f"POST {shown}: HTTP {code}, not accepted; nothing is recorded as sent")
+    progress(f"posted to NiFi: {path.name} -> {shown} (HTTP {code}, {path.stat().st_size} bytes)")
 
 
 def notify(low, images):
@@ -1873,6 +1886,9 @@ def hold_digests(hold, images, low):
     """The digests the hold file names: lines ending @digest, or HOST/REPOSITORY:TAG of an image in images."""
     lines = [line.split()[0] for line in (Path(hold).read_text().splitlines() if hold else []) if line.strip()]
     digests = {line.rpartition("@")[2] for line in lines if "@" in line}
+    for digest in digests:  # a cut-off digest matches nothing, and the image a person meant to stop would go
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise MirrorError(f"hold {digest!r} is not a whole sha256: digest; nothing was requested")
     for name in (line for line in lines if "@" not in line):  # HOST/REPOSITORY:TAG, as report lists it
         found = {i["digest"] for i in images if f"{low}/{i['repository']}:{i['tag']}" == name}
         if not found:  # a mistyped hold would otherwise send the image a person meant to stop
