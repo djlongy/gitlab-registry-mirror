@@ -20,21 +20,22 @@ options() {  # "$@" of the script; sets DRY_RUN and LIST
   if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
   LIST=${1:-scan.txt}
   if [ ! -r "$LIST" ]; then echo "no list of images to scan: $LIST (sync writes scan.txt)" >&2; exit 2; fi
+  if ! grep -q . "$LIST"; then echo "$LIST is empty: nothing to scan" >&2; fi
 }
 
 # Checked before any scan starts, so a bad setting fails at once instead of after the first image.
 check_settings() {
   case "${MIRROR_SCAN_JOBS:-4}" in
-    '' | *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'"; exit 1 ;;
+    '' | *[!0-9]* | 0*) echo "MIRROR_SCAN_JOBS must be a whole number above 0, not '$MIRROR_SCAN_JOBS'" >&2; exit 1 ;;
     *) ;;
   esac
   case "${MIRROR_PROGRESS_EVERY:-60}" in
-    '' | *[!0-9]* | 0*) echo "MIRROR_PROGRESS_EVERY must be a whole number of seconds above 0, not '$MIRROR_PROGRESS_EVERY'"; exit 1 ;;
+    '' | *[!0-9]* | 0*) echo "MIRROR_PROGRESS_EVERY must be a whole number of seconds above 0, not '$MIRROR_PROGRESS_EVERY'" >&2; exit 1 ;;
     *) ;;
   esac
   case "${GRYPE_FAIL_ON:-critical}" in
     negligible | low | medium | high | critical) ;;
-    *) echo "GRYPE_FAIL_ON must be negligible, low, medium, high or critical, not '$GRYPE_FAIL_ON'"; exit 1 ;;
+    *) echo "GRYPE_FAIL_ON must be negligible, low, medium, high or critical, not '$GRYPE_FAIL_ON'" >&2; exit 1 ;;
   esac
   export GRYPE_DB_CACHE_DIR="${GRYPE_DB_CACHE_DIR:-$PWD/.grype-db}"
   # Syft unpacks each image under TMPDIR, Grype its database: a disk of its own with MIRROR_STAGING_DIR.
@@ -60,7 +61,7 @@ run_tool() {
   case $tool in
     syft) binary=${SYFT_BIN:-} image=${SYFT_IMAGE:-} ;;
     grype) binary=${GRYPE_BIN:-} image=${GRYPE_IMAGE:-} ;;
-    *) echo "run_tool: no tool $tool"; return 1 ;;
+    *) echo "run_tool: no tool $tool" >&2; return 1 ;;
   esac
   if [ -z "$binary" ] && [ -x "/$tool" ]; then binary=/$tool; fi
   if [ -n "$binary" ]; then
@@ -72,10 +73,10 @@ run_tool() {
       "$tool" "$@"
       return
     fi
-    echo "no $(echo "$tool" | tr '[:lower:]' '[:upper:]')_BIN, /$tool, podman, docker or $tool on PATH to run $tool"
+    echo "no $(echo "$tool" | tr '[:lower:]' '[:upper:]')_BIN, /$tool, podman, docker or $tool on PATH to run $tool" >&2
     return 1
   }
-  if [ -z "$image" ]; then echo "$(echo "$tool" | tr '[:lower:]' '[:upper:]')_IMAGE is not set"; return 1; fi
+  if [ -z "$image" ]; then echo "$(echo "$tool" | tr '[:lower:]' '[:upper:]')_IMAGE is not set" >&2; return 1; fi
   login="${REGISTRY_AUTH_FILE:-$HOME/.config/containers/auth.json}"
   if [ "$tool" = syft ] && [ -r "$login" ]; then
     set -- -v "$login:/run/registry-login/config.json:ro" -e DOCKER_CONFIG=/run/registry-login \

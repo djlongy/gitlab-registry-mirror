@@ -708,6 +708,8 @@ class MirrorTest(MirrorCase):
             self.assertEqual(seen, [f'https://git.example.internal/api/v4/projects/7/packages/generic/registry-mirror-sbom/{name}/{name}.cdx.json'],
                              'an SBOM already in the directory is not fetched again')
             self.assertEqual((sboms / f'{name}.cdx.json').read_bytes(), b'{"bomFormat": "CycloneDX"}')
+            self.assertEqual((sboms / 'kept.txt').read_text(), f'{name}.cdx.json\n',
+                             'report skips what was downloaded; the one made earlier is not listed')
             with mock.patch.dict(os.environ, env), mock.patch.object(
                     mirror, 'package_request', side_effect=mirror.MirrorError('GET x: HTTP 403')):
                 (sboms / f'{name}.cdx.json').unlink()

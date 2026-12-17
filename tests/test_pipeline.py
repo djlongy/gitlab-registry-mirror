@@ -72,19 +72,51 @@ class PipelineGraph(unittest.TestCase):
         self.assertIn("""- if: '$CI_COMMIT_BRANCH == null || $CI_COMMIT_REF_PROTECTED != "true"'""", job(".deployment"))
 
     def test_only_send_records_a_deployment_and_a_test_branch_deploys_to_dev(self):
-        self.assertIn("variables:\n        MIRROR_ENVIRONMENT: 'mirror-low/dev'", PIPELINE)
-        self.assertIn("  MIRROR_ENVIRONMENT: 'mirror-low/prod'\n", PIPELINE)
-        self.assertEqual(PIPELINE.count("name: $MIRROR_ENVIRONMENT"), 4)
+        # The names are a deployment's to choose: only that a test branch gets one apart from main's.
+        main = re.search(r"^  MIRROR_ENVIRONMENT: '([^']+)'$", PIPELINE, re.M).group(1)
+        branch = re.search(r"^        MIRROR_ENVIRONMENT: '([^']+)'$", PIPELINE, re.M).group(1)
+        self.assertNotEqual(main, branch)
+        self.assertEqual(PIPELINE.count("name: $MIRROR_ENVIRONMENT"), 5)
         self.assertNotIn("action:", job(".send"))
-        for name in (".gate", "report", "sync"):
+        for name in (".gate", "report", "report-junit", "sync"):
             self.assertIn("action: prepare", job(name), name)
 
-    def test_the_junit_report_is_opt_in(self):
-        self.assertIn("  MIRROR_JUNIT:\n    value: 'false'", PIPELINE)
+    def test_the_junit_report_is_a_job_of_its_own_that_only_mirror_junit_true_runs(self):
+        self.assertIn("  MIRROR_JUNIT:\n    value: '", PIPELINE)
+        self.assertIn("options: ['false', 'true']", job("variables").split("MIRROR_JUNIT:", 1)[1].split("description", 1)[0])
+        self.assertNotIn("junit", job("report").lower(), "report never names a JUnit file the runner would miss")
+        junit = job("report-junit")
+        self.assertIn("python3 mirror.py report scan.txt --sbom-dir sbom --junit scan-junit.xml > /dev/null", junit)
+        self.assertIn("junit: scan-junit.xml", junit)
+        self.assertIn("""- if: '$MIRROR_JUNIT != "true"'\n      when: never\n    - !reference [report, rules]""", junit)
+        self.assertIn("needs: [report]", junit)
+
+    def test_report_uploads_no_sbom_sync_downloaded_and_prints_no_api_reply(self):
         script = job("report")
-        self.assertIn('if [ "$MIRROR_JUNIT" = true ]; then junit="--junit scan-junit.xml"; fi', script)
-        self.assertIn("python3 mirror.py report scan.txt --sbom-dir sbom $junit | tee scan-summary.md", script)
-        self.assertIn("junit: scan-junit.xml", script)
+        self.assertIn('if grep -qxF "$base" sbom/kept.txt 2>/dev/null; then continue; fi', script)
+        self.assertIn("--output /dev/null", script)
+
+    def test_verify_can_be_skipped_and_sync_still_runs(self):
+        self.assertIn("""- if: '$MIRROR_VERIFY == "false"'\n      when: never""", job("verify"))
+        self.assertIn("- job: verify\n      artifacts: false\n      optional: true", job("sync"))
+
+    def test_flipping_any_true_false_default_breaks_none_of_these_tests(self):
+        # A deployment sets its own defaults (MIRROR_JUNIT: 'true', say): the tests check the graph, not the choice.
+        global PIPELINE
+        original = PIPELINE
+        flags = re.findall(r"^  ([A-Z_]+):(?:\n    value:)? '(true|false)'$", original, re.M)
+        self.assertIn("MIRROR_JUNIT", [name for name, _ in flags])
+        others = [name for name in unittest.defaultTestLoader.getTestCaseNames(PipelineGraph)
+                  if name != "test_flipping_any_true_false_default_breaks_none_of_these_tests"]
+        try:
+            for name, value in flags:
+                flipped = "false" if value == "true" else "true"
+                PIPELINE = re.sub(rf"^(  {name}:(?:\n    value:)? )'{value}'$", rf"\g<1>'{flipped}'", original, count=1, flags=re.M)
+                result = unittest.TestResult()
+                unittest.TestSuite(PipelineGraph(test) for test in others).run(result)
+                self.assertEqual([str(test) for test, _ in result.failures + result.errors], [], f"{name}: '{flipped}'")
+        finally:
+            PIPELINE = original
 
     def test_only_the_gate_reads_the_hold_lists(self):
         script = job(".send")
