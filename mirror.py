@@ -640,7 +640,7 @@ def runnable(manifest, fetch=None, depth=0):
     recognised by its layers. With fetch, each index child is fetched and checked
     itself; without it, a child is judged by its descriptor.
     """
-    if manifest.get("artifactType"):
+    if artifact(manifest):
         return False
     if chart(manifest):
         return True
@@ -659,9 +659,15 @@ def chart(manifest):
             and all(kind in CHART_LAYERS for kind in kinds))
 
 
+def artifact(descriptor):
+    """True when artifactType names an OCI artifact. Some publishers (Chainguard) set it to the image
+    config type on ordinary images, so that value still means an image."""
+    return descriptor.get("artifactType") not in (None, "", *IMAGE_CONFIGS)
+
+
 def referrer(child):
     """A signature or a BuildKit attestation listed beside the images of an index."""
-    return bool(child.get("artifactType") or (child.get("platform") or {}).get("os") == "unknown"
+    return bool(artifact(child) or (child.get("platform") or {}).get("os") == "unknown"
                 or "vnd.docker.reference.type" in (child.get("annotations") or {}))
 
 
