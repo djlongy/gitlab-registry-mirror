@@ -38,11 +38,11 @@ class PipelineGraph(unittest.TestCase):
         script = job(".send")
         self.assertLess(script.index("fi\n      # A person pressing play"), script.index("MIRROR_HOLD_IMAGES"),
                         "outside the MIRROR_VULN_GATE branch")
-        line = next(l for l in script.splitlines() if "MIRROR_HOLD_IMAGES\" |" in l)
+        line = next(row for row in script.splitlines() if "MIRROR_HOLD_IMAGES\" |" in row)
         command = line.strip().split("then ", 1)[1].removesuffix("; fi").replace(">> held.txt", "")
         out = subprocess.run(["sh", "-c", command], env={"MIRROR_HOLD_IMAGES": "a:1 b:2,c:3\nd:4", "PATH": os.environ["PATH"]},
                              capture_output=True, text=True, check=True).stdout
-        self.assertEqual([l for l in out.splitlines() if l], ["a:1", "b:2", "c:3", "d:4"])
+        self.assertEqual([row for row in out.splitlines() if row], ["a:1", "b:2", "c:3", "d:4"])
 
     def test_exactly_one_send_job_runs_for_either_gate_setting(self):
         self.assertIn("if: '$MIRROR_VULN_GATE == \"true\"'\n      when: never", job("send"))

@@ -735,7 +735,10 @@ class MirrorTest(MirrorCase):
     def test_sync_prunes_kept_sboms_of_digests_it_no_longer_lists_and_the_old_per_digest_versions(self):
         with Registry(self) as registry:
             app, db = self.two_images(registry)
-            name = lambda digest, kind: f"{digest.replace(':', '-')}.{kind}.json"
+
+            def name(digest, kind):
+                return f"{digest.replace(':', '-')}.{kind}.json"
+
             gone = 'sha256:' + 'e' * 64
             files = {1: name(app, 'cdx'), 2: name(app, 'grype'), 3: name(db, 'cdx'), 4: name(gone, 'cdx'), 5: name(gone, 'grype')}
             calls = []
