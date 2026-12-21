@@ -1549,6 +1549,23 @@ class MirrorTest(MirrorCase):
                 mirror.platform_digest('docker://low/x@' + pinned, pinned, 'MIRROR_SOURCE_REGISTRY')
             self.assertIn('--config', call.call_args.args)
 
+    def test_image_config_artifact_type_is_still_an_image(self):
+        # Chainguard's index (docker.io/chainguard/python) marks each platform image this way.
+        amd, arm, pinned = 'sha256:' + 'b'*64, 'sha256:' + 'c'*64, 'sha256:' + 'a'*64
+        config_type = 'application/vnd.oci.image.config.v1+json'
+        index = {'schemaVersion': 2, 'mediaType': mirror.INDEXES[0], 'manifests': [
+            {'mediaType': mirror.MANIFESTS[0], 'digest': amd, 'artifactType': config_type,
+             'platform': {'os': 'linux', 'architecture': 'amd64'}},
+            {'mediaType': mirror.MANIFESTS[0], 'digest': arm, 'artifactType': config_type,
+             'platform': {'os': 'linux', 'architecture': 'arm64'}}]}
+        image = {'schemaVersion': 2, 'mediaType': mirror.MANIFESTS[0], 'config': {'mediaType': config_type},
+                 'layers': [{'mediaType': 'application/vnd.oci.image.layer.v1.tar+gzip'}]}
+        self.assertTrue(mirror.runnable(index, lambda digest: json.dumps(image).encode()))
+        self.assertTrue(mirror.runnable({**image, 'artifactType': config_type}))
+        with mock.patch.dict(os.environ, {'MIRROR_PLATFORM': 'linux/amd64'}), \
+                mock.patch.object(mirror, 'run', return_value=json.dumps(index).encode()):
+            self.assertEqual(mirror.platform_digest('docker://up/x@' + pinned, pinned, 'MIRROR_SOURCE_REGISTRY'), amd)
+
     def test_index_without_platforms_is_selected_by_each_child_config(self):
         amd, arm = 'sha256:' + 'b'*64, 'sha256:' + 'c'*64
         configs = {amd: {'os': 'linux', 'architecture': 'amd64'}, arm: {'os': 'linux', 'architecture': 'arm64'}}
